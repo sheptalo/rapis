@@ -20,29 +20,28 @@ class Room(Struct, frozen=True, omit_defaults=True):
     members: tuple[str, ...] | None = None
 
 
-def create_app() -> App:
-    router = Router(prefix="/rooms")
-    router.parser = MsgSpecParser()
-    rooms: dict[int, Room] = {}
-    room_ids = count(1)
+router = Router(prefix="/rooms")
+router.parser = MsgSpecParser()
+rooms: dict[int, Room] = {}
+room_ids = count(1)
 
-    @router.post("", status=HTTPStatus.CREATED)
-    @MsgSpecParser("body")
-    async def create_room(data: CreateRoom) -> Room:
-        room = Room(next(room_ids), data.name, data.capacity, (data.host,))
-        rooms[room.id] = room
+
+@router.post("", status=HTTPStatus.CREATED)
+@MsgSpecParser("body")
+async def create_room(data: CreateRoom) -> Room:
+    room = Room(next(room_ids), data.name, data.capacity, (data.host,))
+    rooms[room.id] = room
+    return room
+
+
+@router.get("/{room_id}")
+async def get_room(room_id: int, include_members: bool = False) -> Room:
+    room = rooms.get(room_id)
+    if room is None:
+        raise HTTPError(HTTPStatus.NOT_FOUND, "Room not found")
+    if include_members:
         return room
-
-    @router.get("/{room_id}")
-    async def get_room(room_id: int, include_members: bool = False) -> Room:
-        room = rooms.get(room_id)
-        if room is None:
-            raise HTTPError(HTTPStatus.NOT_FOUND, "Room not found")
-        if include_members:
-            return room
-        return Room(room.id, room.name, room.capacity)
-
-    return App(router)
+    return Room(room.id, room.name, room.capacity)
 
 
-app = create_app()
+app = App(router)
