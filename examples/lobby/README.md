@@ -6,11 +6,11 @@ a typed JSON body, path and query parameters, typed JSON responses, and errors.
 Run from the root of this checkout using [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv run --locked --extra standard granian --interface rsgi --workers 1 examples.lobby.main:app
+uv run granian examples.lobby.main:app
 ```
 
-Rooms live in memory. Use one worker so requests share the same room list.
-Restarting the server clears it. There is no database or WebSocket server.
+Rooms live in memory and disappear when the server restarts. Keep the default
+single worker: workers do not share room state.
 
 ## Try it
 
