@@ -14,6 +14,16 @@ uv run benchmarks/frameworks.py
 environment with BlackSheep, Litestar and FastAPI and installs rapis from this
 checkout, C module included.
 
+The default run works from a clean checkout and does not load rapis 0.0.4.
+To include the historical baseline, unpack the `rapis` package from
+`git archive 0.0.4 rapis` into `benchmarks/rapis004` (the package files should
+be directly inside that directory) and rename its absolute `rapis` imports to
+`rapis004`. Then run:
+
+```bash
+uv run benchmarks/frameworks.py --compare-0.0.4
+```
+
 `ROUNDS` and `N` (calls per batch) are read from the environment, e.g.
 `ROUNDS=40 uv run benchmarks/frameworks.py`. Background load skews the
 numbers; on macOS `taskpolicy -t 0 -l 0 uv run ...` keeps the run on the
