@@ -90,6 +90,9 @@ from routes import router
 app = App(router)
 ```
 
+For a runnable app with typed JSON and HTTP error examples, see the
+[Lobby API](examples/lobby).
+
 ### Where handler parameters come from
 
 Resolved once, when the app is built, in this order:
