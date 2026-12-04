@@ -1,0 +1,72 @@
+# Request handling
+
+## Where handler parameters come from
+
+Resolved once, when the app is built, in this order:
+
+1. annotated as `Request` — the request itself;
+2. named like a `{placeholder}` of the path — converted to the annotated type;
+3. listed in some middleware's `provides` — taken from `request.state`;
+4. a parser: `MsgSpecParser("query")` (default) or `MsgSpecParser("body")`; a parser with `fields=[...]` takes exactly those names, a parser without `fields` takes the rest. Set it per handler as a decorator or per router with `router.parser = ...` (inherited by child routers);
+5. otherwise the parameter needs a default value — a missing source raises `BuildError` at startup, not at request time.
+
+With the default JSON serializer, values are encoded with the route status.
+A handler annotated `-> None` returns no body; the default `200` becomes
+`204`, while an explicitly different status is kept. Annotate a handler
+`-> Response` to send a `Response` directly.
+
+`Request` and `Response` are `msgspec.Struct`s: `==` compares their fields, not identity, and they are unhashable, so they cannot be used as dict keys or in sets.
+
+## Middleware and errors
+
+```python
+from rapis import (
+    App,
+    CORSMiddleware,
+    Handler,
+    HTTPError,
+    Request,
+    Response,
+    Router,
+)
+
+# The example header is request data, not authentication.
+root = Router()
+# outer middlewares live on the root router only and see every request, 404 included
+root.outer_middlewares.append(
+    CORSMiddleware(allow_origins=["https://example.com"])
+)
+
+
+class ClientName:
+    # The `user` parameter of handlers comes from request.state.
+    provides = ("user",)
+
+    async def __call__(self, handler: Handler, request: Request) -> Response:
+        request.state["user"] = request.scope.headers.get(
+            "x-client-name", "anonymous"
+        )
+        return await handler(request)
+
+
+api = Router(prefix="/api")
+api.middlewares.append(ClientName())  # this router and its children
+root.include_router(api)
+
+
+@api.get("/me")
+async def me(user: str) -> dict:
+    return {"user": user}
+
+
+# Methods without a shortcut.
+@api.route("/items/{item_id}", methods=["PUT", "PATCH"])
+async def update_item(item_id: int) -> None:
+    # For item 3: 404 {"detail": "item 3 not found"}
+    raise HTTPError(404, f"item {item_id} not found")
+
+
+app = App(root)
+```
+
+A middleware should return a `Response` instead of raising. If it raises, its own code after `await handler(request)` is skipped, so CORS, for example, cannot add headers to that error; the app still turns the exception into a response (`HTTPError` mapping) or a `500`. Errors raised deeper, in handlers or in inner middlewares, are already responses by the time an outer middleware sees them, so outer middlewares decorate them as usual.
