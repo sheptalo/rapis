@@ -120,14 +120,19 @@ from rapis import (
 
 root = Router()
 # outer middlewares live on the root router only and see every request, 404 included
-root.outer_middlewares.append(CORSMiddleware(allow_origins=["https://example.com"]))
+root.outer_middlewares.append(
+    CORSMiddleware(allow_origins=["https://example.com"])
+)
 
 
 class Auth:
-    provides = ("user",)  # the `user` parameter of handlers comes from request.state
+    # The `user` parameter of handlers comes from request.state.
+    provides = ("user",)
 
     async def __call__(self, handler: Handler, request: Request) -> Response:
-        request.state["user"] = request.scope.headers.get("x-user", "anonymous")
+        request.state["user"] = request.scope.headers.get(
+            "x-user", "anonymous"
+        )
         return await handler(request)
 
 
@@ -141,9 +146,11 @@ async def me(user: str) -> dict:
     return {"user": user}
 
 
-@api.route("/items/{item_id}", methods=["PUT", "PATCH"])  # methods without a shortcut
+# Methods without a shortcut.
+@api.route("/items/{item_id}", methods=["PUT", "PATCH"])
 async def update_item(item_id: int) -> None:
-    raise HTTPError(404, f"item {item_id} not found")  # 404 {"detail": "item 3 not found"}
+    # For item 3: 404 {"detail": "item 3 not found"}
+    raise HTTPError(404, f"item {item_id} not found")
 
 
 app = App(root)
