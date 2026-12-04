@@ -5,7 +5,7 @@
 # [tool.uv.sources]
 # rapis = { path = "..", editable = true }
 # ///
-"""Per-request latency of rapis (0.1 and 0.0.4), BlackSheep, Litestar, FastAPI.
+"""Per-request latency of rapis, BlackSheep, Litestar and FastAPI.
 
 In-process, no server: see benchmarks/README.md for the method.
 
@@ -13,6 +13,7 @@ In-process, no server: see benchmarks/README.md for the method.
     ROUNDS=40 N=20000 uv run benchmarks/frameworks.py
 """
 
+import argparse
 import asyncio
 import gc
 import os
@@ -32,11 +33,6 @@ from litestar import Litestar, get
 import rapis
 import rapis._query
 import rapis.types
-
-# rapis 0.0.4: тег 0.0.4 в benchmarks/rapis004, пакет переименован, чтобы
-# обе версии работали в одном процессе
-from rapis004 import Query, WebApp
-from rapis004.entities.middleware import Middleware
 
 ROUNDS = int(os.environ.get("ROUNDS", "20"))
 N = int(os.environ.get("N", "10000"))
@@ -60,7 +56,6 @@ ASGI = ("BlackSheep", "Litestar", "FastAPI")
 RAPIS = "rapis"
 RAPIS_NO_C = "rapis (no C)"
 RAPIS_004 = "rapis 0.0.4"
-VARIANTS = (RAPIS, RAPIS_NO_C, RAPIS_004, *ASGI)
 
 # rapis выбирает parse_query при импорте; вариант «no C» на время своих
 # пачек подменяет его Python-версией
@@ -149,6 +144,17 @@ class Pass004:  # RSGI-мидлварь 0.0.4: фабрика получает �
 
 
 def rapis004_apps() -> dict:
+    try:
+        from rapis004 import Query, WebApp
+        from rapis004.entities.middleware import Middleware
+    except ModuleNotFoundError as exc:
+        if exc.name != "rapis004":
+            raise
+        raise SystemExit(
+            "--compare-0.0.4 requires benchmarks/rapis004; "
+            "see benchmarks/README.md for setup."
+        ) from None
+
     # свой API 0.0.4: WebApp и AppRouter, параметры запроса — Query[T];
     # обработчики возвращают "" и отвечают 204, как None у rapis 0.1
     apps = {}
@@ -525,13 +531,13 @@ def use(variant: str) -> None:
     )
 
 
-def table(title: str, rows: list, fmt) -> None:
-    print(f"\n{title:26}" + "".join(f"{v:>17}" for v in VARIANTS))
+def table(title: str, rows: list, fmt, variants: tuple[str, ...]) -> None:
+    print(f"\n{title:26}" + "".join(f"{v:>17}" for v in variants))
     for name, cells in rows:
-        print(f"{name:26}" + "".join(f"{fmt(cells[v]):>17}" for v in VARIANTS))
+        print(f"{name:26}" + "".join(f"{fmt(cells[v]):>17}" for v in variants))
 
 
-async def main() -> None:
+async def main(compare_004: bool) -> None:
     print(
         f"Python {sys.version.split()[0]}, "
         + ", ".join(
@@ -549,15 +555,17 @@ async def main() -> None:
         print(
             "rapis C module is not built: both rapis 0.1 columns are the same"
         )
+    legacy = {RAPIS_004: rapis004_apps()} if compare_004 else {}
     rapis_built = rapis_apps()
     built = {
         RAPIS: rapis_built,
         RAPIS_NO_C: rapis_built,
-        RAPIS_004: rapis004_apps(),
+        **legacy,
         "BlackSheep": bs_apps(),
         "Litestar": ls_apps(),
         "FastAPI": fa_apps(),
     }
+    variants = tuple(built)
     for app in built["BlackSheep"].values():
         await app.start()
     scenarios = []
@@ -568,7 +576,7 @@ async def main() -> None:
                 *(asgi_caller if v in ASGI else rsgi_caller)(built[v][key]),
                 asgi_scopes if v in ASGI else rsgi_scopes,
             )
-            for v in VARIANTS
+            for v in variants
         }
         scenarios.append((name, rsgi_scopes, asgi_scopes, runs))
     for _, _, _, runs in scenarios:  # прогрев и проверка, что все отвечают 204
@@ -585,18 +593,18 @@ async def main() -> None:
     best, ratios = [], []
     rng = random.Random(0)
     for name, rsgi_scopes, asgi_scopes, runs in scenarios:
-        res = {v: [] for v in VARIANTS}
+        res = {v: [] for v in variants}
         base, base_asgi = [], []
         for _ in range(ROUNDS):
             base.append(await batch(noop, rsgi_scopes))
             base_asgi.append(await batch(scope_copy, asgi_scopes))
-            for v in rng.sample(VARIANTS, len(VARIANTS)):
+            for v in rng.sample(variants, len(variants)):
                 use(v)
                 call, _, sc = runs[v]
                 res[v].append(await batch(call, sc))
-        own = {v: min(base_asgi if v in ASGI else base) for v in VARIANTS}
-        net = {v: [t - own[v] for t in res[v]] for v in VARIANTS}
-        best.append((name, {v: min(net[v]) for v in VARIANTS}))
+        own = {v: min(base_asgi if v in ASGI else base) for v in variants}
+        net = {v: [t - own[v] for t in res[v]] for v in variants}
+        best.append((name, {v: min(net[v]) for v in variants}))
         ratios.append(
             (
                 name,
@@ -604,15 +612,23 @@ async def main() -> None:
                     v: statistics.median(
                         x / y for x, y in zip(net[v], net[RAPIS])
                     )
-                    for v in VARIANTS
+                    for v in variants
                 },
             )
         )
         print(f"  {name}: done", file=sys.stderr)
     use(RAPIS)
 
-    table("ns per request, best", best, lambda x: f"{x:.0f}")
-    table("relative to rapis", ratios, lambda x: f"{x:.2f}")
+    table("ns per request, best", best, lambda x: f"{x:.0f}", variants)
+    table("relative to rapis", ratios, lambda x: f"{x:.2f}", variants)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--compare-0.0.4",
+        dest="compare_004",
+        action="store_true",
+        help="include the optional local rapis 0.0.4 baseline",
+    )
+    asyncio.run(main(parser.parse_args().compare_004))
