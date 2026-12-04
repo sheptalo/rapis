@@ -1,10 +1,13 @@
 # Rapis
 
+[![Python versions](https://img.shields.io/pypi/pyversions/rapis.svg?color=%2334D058)](https://pypi.org/project/rapis)
+[![Current version](https://img.shields.io/pypi/v/rapis?color=%2334D058&label=PyPI)](https://pypi.org/project/rapis)
+[![Current status](https://img.shields.io/pypi/status/rapis)](https://pypi.org/project/rapis)
+![PyPI - Downloads](https://img.shields.io/pypi/dm/rapis)
+
 Rapis is a small async HTTP framework for [RSGI](https://github.com/emmett-framework/granian/blob/master/docs/spec/RSGI.md).
 It runs on Granian, uses [msgspec](https://msgspec.dev/) for JSON validation
 and serialization, and resolves handler arguments when the app is built.
-
-**Python 3.12+ · MIT · Pre-alpha**
 
 ## Quick start
 
