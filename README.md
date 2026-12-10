@@ -7,14 +7,14 @@
 
 Rapis is a small async HTTP framework for [RSGI](https://github.com/emmett-framework/granian/blob/master/docs/spec/RSGI.md).
 It runs on Granian, uses [msgspec](https://msgspec.dev/) for JSON validation
-and serialization, and resolves handler arguments when the app is built.
+and serialization.
 
 ## Quick start
 
-In a Python virtual environment, install Rapis 0.1.0 with Granian:
+In a Python virtual environment, install Rapis with Granian:
 
 ```bash
-pip install 'rapis[standard]==0.1.0'
+pip install 'rapis[standard]'
 ```
 
 Save this as `main.py`:
