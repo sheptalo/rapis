@@ -63,6 +63,15 @@ and two routes for creating and reading rooms. Run it from a checkout with
 uv run granian examples.lobby.main:app
 ```
 
+## Tests
+
+```bash
+uv run --locked pytest --cov --cov-report=term-missing
+```
+
+CI reports Python line and branch coverage in the Python 3.12 job summary.
+The C extension is not included in that percentage.
+
 ## More
 
 - [Request handling](https://github.com/sheptalo/rapis/blob/main/docs/request-handling.md): argument resolution, responses,

@@ -334,3 +334,156 @@ def test_mapping_is_the_same_with_and_without_outer(outer: bool) -> None:
     assert call(app, path="/http").payload == b'{"detail":"conflict"}'
     assert call(app, path="/missing").payload == b'{"detail":"Not Found"}'
     assert call(app, path="/crash").status == 500
+
+
+def test_nested_routes_inherit_parser_and_middleware() -> None:
+    class ProvideLabel:
+        provides = ("label",)
+
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            request.state["label"] = "parent"
+            return await handler(request)
+
+    root = Router(prefix="/api")
+    root.parser = MsgSpecParser()
+    root.middlewares.append(ProvideLabel())
+    nested = Router(prefix="/items")
+    root.include_router(nested)
+
+    @nested.get("/{item_id}")
+    async def item(
+        request: Request, item_id: int, label: str, limit: int
+    ) -> dict[str, int | str]:
+        return {
+            "method": request.scope.method,
+            "item": item_id,
+            "label": label,
+            "limit": limit,
+        }
+
+    proto = call(App(root), path="/api/items/7", query="limit=2")
+    assert proto.status == 200
+    assert json.loads(proto.payload) == {
+        "method": "GET",
+        "item": 7,
+        "label": "parent",
+        "limit": 2,
+    }
+
+
+@pytest.mark.parametrize(
+    ("body", "want"),
+    [(b"", {"quantity": 3}), (b'{"quantity":7}', {"quantity": 7})],
+)
+def test_body_parser_binds_explicit_fields(
+    body: bytes, want: dict[str, int]
+) -> None:
+    router = Router()
+
+    @router.post("/", status=201)
+    @MsgSpecParser("body", fields=("quantity",))
+    async def create(quantity: int = 3) -> dict[str, int]:
+        return {"quantity": quantity}
+
+    proto = call(App(router), "POST", body=body)
+    assert proto.status == 201
+    assert json.loads(proto.payload) == want
+
+
+@pytest.mark.parametrize(
+    ("body", "want"),
+    [(b"", {"quantity": 3}), (b'{"quantity":7}', {"quantity": 7})],
+)
+def test_struct_body_uses_default_only_when_empty(
+    body: bytes, want: dict[str, int]
+) -> None:
+    class Payload(msgspec.Struct):
+        quantity: int
+
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("body")
+    async def create(payload: Payload = Payload(3)) -> dict[str, int]:
+        return {"quantity": payload.quantity}
+
+    proto = call(App(router), "POST", body=body)
+    assert proto.status == 200
+    assert json.loads(proto.payload) == want
+
+
+def test_cors_preflight_echoes_headers_and_respects_origin() -> None:
+    router = Router()
+    router.outer_middlewares.append(
+        CORSMiddleware(("https://allowed.example",), ("POST",), 42)
+    )
+    app = App(router)
+    headers = {
+        "origin": "https://allowed.example",
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "content-type",
+    }
+
+    proto = call(app, "OPTIONS", headers=headers)
+    assert proto.status == 204
+    assert proto.payload == b""
+    assert dict(proto.headers) == {
+        "access-control-allow-origin": "https://allowed.example",
+        "access-control-allow-methods": "POST",
+        "access-control-max-age": "42",
+        "access-control-allow-headers": "content-type",
+        "vary": "origin",
+    }
+
+    del headers["access-control-request-headers"]
+    proto = call(app, "OPTIONS", headers=headers)
+    assert proto.status == 204
+    assert "access-control-allow-headers" not in dict(proto.headers)
+
+    headers["origin"] = "https://other.example"
+    proto = call(app, "OPTIONS", headers=headers)
+    assert proto.status == 404
+    assert "access-control-allow-origin" not in dict(proto.headers)
+
+
+def test_explicit_and_unannotated_responses_are_not_reencoded() -> None:
+    router = Router()
+
+    @router.get("/typed")
+    async def typed() -> Response:
+        return Response(202, [("x-test", "raw")], b"raw")
+
+    @router.get("/inferred")
+    async def inferred():  # noqa: ANN202
+        return Response(202, [("x-test", "raw")], b"raw")
+
+    @router.get("/json")
+    async def json_body():  # noqa: ANN202
+        return {"raw": False}
+
+    app = App(router)
+    for path in ("/typed", "/inferred"):
+        proto = call(app, path=path)
+        assert (proto.status, proto.headers, proto.payload) == (
+            202,
+            [("x-test", "raw")],
+            b"raw",
+        )
+    proto = call(app, path="/json")
+    assert (proto.status, proto.payload) == (200, b'{"raw":false}')
+
+
+def test_float_path_parameter_uses_typed_conversion() -> None:
+    router = Router()
+
+    @router.get("/{value}")
+    async def handler(value: float) -> dict[str, float]:
+        return {"value": value}
+
+    app = App(router)
+    proto = call(app, path="/2.5")
+    assert proto.status == 200
+    assert json.loads(proto.payload) == {"value": 2.5}
+    assert call(app, path="/not-a-float").status == 400

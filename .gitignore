@@ -14,3 +14,6 @@ wheels/
 
 .clangd
 benchmarks/rapis004
+
+# Coverage data
+.coverage
