@@ -6,6 +6,15 @@ from rapis.types import Param, Parser, ParserCallable
 
 
 class MsgSpecParser(Parser):
+    """Bind and validate query strings or JSON bodies using msgspec.
+
+    Assign `MsgSpecParser()` to `router.parser` for a query default,
+    or decorate a route with `@MsgSpecParser("body")` to read JSON.
+    Pass `fields=("limit",)` to target specific handler arguments.
+    When a body parser is assigned a single `msgspec.Struct` parameter,
+    the entire JSON document is decoded into that struct.
+    """
+
     def __init__(
         self, source: str = "query", fields: Sequence[str] | None = None
     ) -> None:

@@ -6,6 +6,18 @@ from rapis.types import Response, Serializer, SerializerCallable
 
 
 class JsonSerializer(Serializer):
+    """Render handler results as JSON using the route's status.
+
+    A handler annotated with `-> Response` supplies its own status,
+    headers and body. A `None` annotation produces an empty response
+    (204 if the configured status is 200). For an unannotated handler
+    or one annotated with `Any`, a returned `Response` is passed through;
+    other values are encoded as JSON.
+
+    Rapis uses the `json` instance by default. It can also be used as
+    a route decorator to override a custom router default.
+    """
+
     def build(self, tp: Any, status: int) -> SerializerCallable:
         if tp is None or tp is type(None):
             code = 204 if status == 200 else status

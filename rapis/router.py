@@ -13,6 +13,18 @@ logger = logging.getLogger("rapis")
 
 
 class Router:
+    """Group HTTP routes under a shared prefix and configuration.
+
+    Register async handlers with `@router.get(...)`, `@router.post(...)`
+    or `@router.route(...)`. Use `include_router(child)` to nest a
+    router; prefixes and inner middleware accumulate, while descendants
+    inherit parser and serializer defaults unless they set their own.
+
+    Set `parser` or `serializer` for a subtree, or decorate a single
+    handler to override the corresponding default. Put dispatch-wide
+    middleware, such as CORS, in the root router's `outer_middlewares`.
+    """
+
     def __init__(self, prefix: str = "") -> None:
         self.prefix = prefix
         self.children: list[Router] = []
