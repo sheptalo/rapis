@@ -4,6 +4,15 @@ from rapis.types import Handler, Request, Response
 
 
 class CORSMiddleware:
+    """Add CORS headers and handle browser preflight requests.
+
+    Add an instance to the root router's `outer_middlewares` so it can
+    answer preflight requests before route matching. Set `allow_origins`
+    to an explicit list or use the default wildcard. For allowed origins,
+    `allow_methods` and `max_age` are advertised on preflight responses;
+    the middleware does not enforce a route's allowed methods.
+    """
+
     def __init__(
         self,
         allow_origins: Sequence[str] = ("*",),

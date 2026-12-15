@@ -29,6 +29,13 @@ PARAM = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class HttpProtocol(Protocol):
+    """The RSGI server interface for an HTTP exchange.
+
+    Call `await request.proto()` to read the full body manually when a
+    parser has not already read it. Rapis sends the final `Response`
+    through this protocol; handlers normally return rather than send it.
+    """
+
     async def __call__(self) -> bytes: ...
     def __aiter__(self) -> Any: ...
     async def client_disconnect(self) -> None: ...
@@ -51,6 +58,12 @@ class HttpProtocol(Protocol):
 class Scope(
     Protocol
 ):  # source: https://github.com/emmett-framework/granian/blob/master/docs/spec/RSGI.md
+    """Request metadata supplied by the RSGI server.
+
+    Use `request.scope` for the HTTP method, headers and raw URL data.
+    Use `request.query` for parsed query values.
+    """
+
     proto: Literal["http", "ws"]
     rsgi_version: str
     http_version: str
@@ -65,12 +78,27 @@ class Scope(
 
 
 class Response(msgspec.Struct):
+    """An HTTP response with a status code, header pairs and a bytes body.
+
+    Return it directly from a handler annotated with `-> Response` to
+    control the wire response, for example
+    `Response(302, [("Location", "/login")])` for a redirect.
+    """
+
     status: int = 200
     headers: Headers = msgspec.field(default_factory=list)
     body: bytes = b""
 
 
 class Request(msgspec.Struct):
+    """The current HTTP request, injected into any parameter typed `Request`.
+
+    `scope` exposes server metadata; `path_params` contains raw path
+    strings, and `query` parses the query string on first access. Use
+    `state` to share values with middleware on this request. Rapis fills
+    `body` before binding arguments if a selected parser needs it.
+    """
+
     scope: Scope
     proto: HttpProtocol
     path_params: dict[str, str] = msgspec.field(default_factory=dict)
@@ -88,6 +116,13 @@ class Request(msgspec.Struct):
 
 @dataclass(frozen=True, slots=True)
 class Param:
+    """One handler parameter as seen by `Parser.build()`.
+
+    Use `name` as the key in the parsed arguments and `type` for
+    conversion. If `required` is false, `default` holds the Python
+    default value; otherwise it is `inspect.Parameter.empty`.
+    """
+
     name: str
     type: Any
     default: Any
@@ -102,6 +137,20 @@ type ExceptionHandler[T] = Callable[[T, Request], Response]
 
 
 class Middleware(Protocol):
+    """An async callable that wraps the next handler.
+
+    Implement `__call__(handler, request)` and return
+    `await handler(request)`, or return a `Response` to stop the chain.
+    Add an instance to `router.middlewares` to cover routes on that router
+    and its children. The root's `outer_middlewares` wraps dispatch
+    itself, including unmatched requests.
+
+    Inner middleware can declare optional `provides = ("user",)`.
+    Write `request.state["user"]` before calling the next handler to
+    supply an argument named `user`. A regular middleware can omit
+    `provides`; outer middleware does not declare injectable arguments.
+    """
+
     async def __call__(
         self, handler: Handler, request: Request
     ) -> Response: ...
@@ -111,6 +160,20 @@ type ParserCallable = Callable[[Request], dict[str, Any]]
 
 
 class Parser:
+    """Build a function that binds request data to handler arguments.
+
+    Use a parser instance as a route decorator, or assign it to
+    `router.parser` as a default. Explicit route parsers replace the
+    router default. Set `fields` to the names you handle, or to `None`
+    to take arguments not claimed by another source. Named fields must
+    exist on every handler the parser is applied to. Set `needs_body`
+    to `True` if you read `request.body`.
+
+    `build(params)` runs during route compilation with only the parameters
+    assigned to this parser. Return a synchronous callable that accepts a
+    `Request` and returns a dict of keyword arguments for the handler.
+    """
+
     fields: Sequence[str] | None
     needs_body: bool
 
@@ -126,6 +189,18 @@ type SerializerCallable = Callable[[Any], Response]
 
 
 class Serializer:
+    """Build a function that turns a handler result into a `Response`.
+
+    Use an instance as a route decorator or set `router.serializer`
+    as a default. A route serializer overrides the router default;
+    Rapis uses JSON when neither is configured.
+
+    `build(tp, status)` receives the handler's return annotation
+    (`inspect.Parameter.empty` if omitted) and the configured route
+    status. It runs during route compilation. Return a synchronous
+    callable that accepts the handler result and returns a `Response`.
+    """
+
     def __call__[F: Callable[..., Any]](self, func: F) -> F:
         setattr(func, SERIALIZER_LITERAL, self)
         return func
@@ -136,6 +211,8 @@ class Serializer:
 
 @dataclass(slots=True)
 class HandlerSpec:
+    """Route registration data passed from `Router` to the builder."""
+
     func: Callable[..., Awaitable[Any]]
     path: str
     methods: tuple[str, ...]

@@ -26,6 +26,16 @@ type Entry = Callable[[Scope, HttpProtocol], Awaitable[None]]
 
 
 class App:
+    """Run an HTTP router tree as an RSGI application.
+
+    Register routes and middleware, then expose `app = App(router)` to
+    an RSGI server such as Granian. The server compiles the routes at
+    startup; `build()` can also be called explicitly to validate the
+    configuration. Optional `exception_handlers` map exception types
+    to synchronous callables that accept the exception and the request
+    and return a `Response`.
+    """
+
     def __init__(
         self,
         router: Router,
