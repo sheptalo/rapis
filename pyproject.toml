@@ -42,6 +42,7 @@ dev = [
     "mypy>=2.4.0",
     "pre-commit>=4.6.0",
     "pytest>=9.0.3",
+    "pytest-cov>=7.1.0",
     "ruff>=0.15.12",
     "ty>=0.0.34",
     "uvloop>=0.22.1",
@@ -109,3 +110,8 @@ test-command = [
 
 [tool.mypy]
 strict = "True"
+
+
+[tool.coverage.run]
+branch = true
+source = ["rapis"]

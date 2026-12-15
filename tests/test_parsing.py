@@ -6,7 +6,7 @@ from urllib.parse import parse_qsl
 
 import pytest
 
-from rapis import App, BuildError, Router
+from rapis import App, BuildError, CORSMiddleware, MsgSpecParser, Router
 from rapis._query import parse_query as python_parse_query
 from rapis.types import parse_query
 
@@ -126,4 +126,74 @@ def test_repeated_path_param_is_rejected() -> None:
         return x
 
     with pytest.raises(BuildError):
+        App(router).build()
+
+
+def test_duplicate_route_fails_at_build() -> None:
+    router = Router()
+
+    @router.get("/")
+    async def first() -> None: ...
+
+    @router.get("/")
+    async def second() -> None: ...
+
+    with pytest.raises(BuildError, match="ambiguous handlers for GET"):
+        App(router).build()
+
+
+def test_required_parameter_without_source_fails_at_build() -> None:
+    router = Router()
+
+    @router.get("/")
+    async def handler(unbound: int) -> int:
+        return unbound
+
+    with pytest.raises(
+        BuildError, match="parameter 'unbound'.*not have an? source"
+    ):
+        App(router).build()
+
+
+def test_path_parameter_without_handler_argument_fails_at_build() -> None:
+    router = Router()
+
+    @router.get("/{item_id}")
+    async def handler() -> None: ...
+
+    with pytest.raises(BuildError, match="not allowed.*item_id"):
+        App(router).build()
+
+
+def test_nested_outer_middleware_fails_at_build() -> None:
+    root = Router()
+    child = Router(prefix="/nested")
+    child.outer_middlewares.append(CORSMiddleware())
+    root.include_router(child)
+
+    with pytest.raises(BuildError, match="outer middlewares.*root router"):
+        App(root).build()
+
+
+def test_two_parsers_cannot_both_claim_remaining_arguments() -> None:
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("query")
+    @MsgSpecParser("body")
+    async def handler(value: int) -> int:
+        return value
+
+    with pytest.raises(BuildError, match="Only one parser"):
+        App(router).build()
+
+
+def test_parser_cannot_claim_unknown_handler_field() -> None:
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("body", fields=("unknown",))
+    async def handler() -> None: ...
+
+    with pytest.raises(BuildError, match="unknown parser fields.*unknown"):
         App(router).build()

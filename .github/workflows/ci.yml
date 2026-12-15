@@ -43,4 +43,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked
-      - run: uv run --no-sync pytest -q
+      - name: Run tests
+        if: matrix.python-version != '3.12'
+        run: uv run --no-sync pytest -q
+      - name: Run tests with coverage
+        if: matrix.python-version == '3.12'
+        run: uv run --no-sync pytest -q --cov --cov-report=term-missing
+      - name: Add coverage to job summary
+        if: matrix.python-version == '3.12'
+        run: uv run --no-sync coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
