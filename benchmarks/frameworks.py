@@ -21,57 +21,69 @@ import random
 import statistics
 import sys
 import time
-from http import HTTPStatus
+from collections.abc import Awaitable, Callable
 from importlib.metadata import version
 from types import SimpleNamespace
+from typing import NamedTuple
 
 from blacksheep import Application
-from blacksheep.server.routing import Router as BSRouter
+from blacksheep.server.routing import Router as BlackSheepRouter
 from fastapi import FastAPI
 from litestar import Litestar, get
 
 import rapis
-import rapis._query
 import rapis.types
+from rapis._query import parse_query as python_parse_query
 
 ROUNDS = int(os.environ.get("ROUNDS", "20"))
-N = int(os.environ.get("N", "10000"))
-WARM = 500  # после чужого варианта кеши процессора холодные
-Q6 = "a=1&b=2&c=3&d=4&e=5&f=6"
-QENC = "q=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82+%D0%BC%D0%B8%D1%80&page=2"
-NO_CONTENT = HTTPStatus.NO_CONTENT
-SCENARIOS = [  # название, приложение, путь ({id} — свой у каждого запроса), query
-    ("empty, 204", "empty", "/", ""),
-    ("path, 1 dynamic route", "item", "/items/{id}", ""),
-    ("path, 50 dynamic routes", "dyn50", "/r49/{id}", ""),
-    ("path, 200 dynamic routes", "dyn200", "/r199/{id}", ""),
-    ("query, 2 params", "query", "/query", "skip=256&limit=10"),
-    ("query, 6 params", "query6", "/query6", Q6),
-    ("query, %-encoded", "search", "/search", QENC),
-    ("empty + 1 middleware", "mw1", "/", ""),
-    ("empty + 3 middleware", "mw3", "/", ""),
-    ("empty + 5 middleware", "mw5", "/", ""),
-]
-ASGI = ("BlackSheep", "Litestar", "FastAPI")
+REQUESTS_PER_BATCH = int(os.environ.get("N", "10000"))
+WARMUP_REQUESTS = 500
 RAPIS = "rapis"
 RAPIS_NO_C = "rapis (no C)"
-RAPIS_004 = "rapis 0.0.4"
 
-# rapis выбирает parse_query при импорте; вариант «no C» на время своих
-# пачек подменяет его Python-версией
+# Rapis binds its query parser at import time. Save it between runs.
 NATIVE_QUERY = rapis.types.parse_query
-PYTHON_QUERY = rapis._query.parse_query
+
+SIX_PARAMS = "a=1&b=2&c=3&d=4&e=5&f=6"
+ENCODED_QUERY = (
+    "q=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82+%D0%BC%D0%B8%D1%80&page=2"
+)
 
 
-# --- rapis 0.1 ---------------------------------------------------------------
-class Pass:
-    async def __call__(self, handler, request):
+class Scenario(NamedTuple):
+    name: str
+    app_key: str
+    path: str
+    query: str = ""
+
+    @property
+    def target(self) -> str:
+        return f"{self.path}?{self.query}" if self.query else self.path
+
+
+SCENARIOS = [
+    Scenario("empty, 204", "empty", "/"),
+    Scenario("path, 1 dynamic route", "item", "/items/{id}"),
+    Scenario("path, 50 dynamic routes", "dyn50", "/r49/{id}"),
+    Scenario("path, 200 dynamic routes", "dyn200", "/r199/{id}"),
+    Scenario("query, 2 params", "query", "/query", "skip=256&limit=10"),
+    Scenario("query, 6 params", "query6", "/query6", SIX_PARAMS),
+    Scenario("query, %-encoded", "search", "/search", ENCODED_QUERY),
+    Scenario("empty + 1 middleware", "mw1", "/"),
+    Scenario("empty + 3 middleware", "mw3", "/"),
+    Scenario("empty + 5 middleware", "mw5", "/"),
+]
+
+
+class RapisMiddleware:
+    async def __call__(
+        self, handler: rapis.Handler, request: rapis.Request
+    ) -> rapis.Response:
         return await handler(request)
 
 
+# Separate apps keep unrelated routes out of each router's search path.
 def rapis_apps() -> dict:
-    # у каждого сценария свой роутер только со своими маршрутами: роутер
-    # с линейным поиском не должен платить за маршруты чужих сценариев
     apps = {}
 
     router = rapis.Router()
@@ -114,170 +126,78 @@ def rapis_apps() -> dict:
 
     apps["search"] = rapis.App(router)
 
-    for k in (50, 200):
+    for route_count in (50, 200):
         router = rapis.Router()
-        for i in range(k):
+        for index in range(route_count):
 
-            @router.get(f"/r{i}/{{item_id}}")
-            async def h(item_id: int) -> None: ...
+            @router.get(f"/r{index}/{{item_id}}")
+            async def dynamic_item(item_id: int) -> None: ...
 
-        apps[f"dyn{k}"] = rapis.App(router)
+        apps[f"dyn{route_count}"] = rapis.App(router)
 
-    for k in (1, 3, 5):
-        mw = rapis.Router()
-        mw.middlewares.extend(Pass() for _ in range(k))
-        mw.get("/")(empty)
-        apps[f"mw{k}"] = rapis.App(mw)
+    for layers in (1, 3, 5):
+        router = rapis.Router()
+        router.middlewares.extend(RapisMiddleware() for _ in range(layers))
+        router.get("/")(empty)
+        apps[f"mw{layers}"] = rapis.App(router)
 
     for app in apps.values():
         app.build()
     return apps
 
 
-# --- rapis 0.0.4 -------------------------------------------------------------
-class Pass004:  # RSGI-мидлварь 0.0.4: фабрика получает приложение первым
-    def __init__(self, app) -> None:
-        self.app = app
-
-    async def __call__(self, scope, proto) -> None:
-        await self.app(scope, proto)
-
-
-def rapis004_apps() -> dict:
-    try:
-        from rapis004 import Query, WebApp
-        from rapis004.entities.middleware import Middleware
-    except ModuleNotFoundError as exc:
-        if exc.name != "rapis004":
-            raise
-        raise SystemExit(
-            "--compare-0.0.4 requires benchmarks/rapis004; "
-            "see benchmarks/README.md for setup."
-        ) from None
-
-    # свой API 0.0.4: WebApp и AppRouter, параметры запроса — Query[T];
-    # обработчики возвращают "" и отвечают 204, как None у rapis 0.1
-    apps = {}
-
-    app = WebApp()
-
-    @app.router.get("/", status=NO_CONTENT)
-    async def empty() -> str:
-        return ""
-
-    apps["empty"] = app
-
-    app = WebApp()
-
-    @app.router.get("/items/{item_id}", status=NO_CONTENT)
-    async def item(item_id: int) -> str:
-        return ""
-
-    apps["item"] = app
-
-    app = WebApp()
-
-    @app.router.get("/query", status=NO_CONTENT)
-    async def query(skip: Query[int] = 0, limit: Query[int] = 10) -> str:
-        return ""
-
-    apps["query"] = app
-
-    app = WebApp()
-
-    @app.router.get("/query6", status=NO_CONTENT)
-    async def query6(
-        a: Query[int] = 0,
-        b: Query[int] = 0,
-        c: Query[int] = 0,
-        d: Query[int] = 0,
-        e: Query[int] = 0,
-        f: Query[int] = 0,
-    ) -> str:
-        return ""
-
-    apps["query6"] = app
-
-    app = WebApp()
-
-    @app.router.get("/search", status=NO_CONTENT)
-    async def search(q: Query[str] = "", page: Query[int] = 1) -> str:
-        return ""
-
-    apps["search"] = app
-
-    for k in (50, 200):
-        app = WebApp()
-        for i in range(k):
-
-            @app.router.get(f"/r{i}/{{item_id}}", status=NO_CONTENT)
-            async def h(item_id: int) -> str:
-                return ""
-
-        apps[f"dyn{k}"] = app
-
-    for k in (1, 3, 5):
-        app = WebApp()
-        app.router.middlewares.extend(Middleware(Pass004) for _ in range(k))
-        app.router.get("/", status=NO_CONTENT)(empty)
-        apps[f"mw{k}"] = app
-
-    return apps
-
-
-class Proto:
+class RSGIProtocol:
     def __init__(self) -> None:
         self.status = None
 
     async def __call__(self) -> bytes:
         return b""
 
-    def response_bytes(self, status, headers, body) -> None:
+    def response_bytes(
+        self, status: int, _headers: list, _body: bytes
+    ) -> None:
         self.status = status
 
 
-def rsgi_caller(app):
-    proto = Proto()
-    # rapis 0.1 отдаёт __rsgi__, у 0.0.4 приложение вызывается само
-    rsgi = getattr(app, "__rsgi__", app)
+def rsgi_caller(app: rapis.App):
+    protocol = RSGIProtocol()
+    rsgi = app.__rsgi__
 
     async def call(scope) -> None:
-        await rsgi(scope, proto)
+        await rsgi(scope, protocol)
 
-    return call, lambda: proto.status
+    return call, lambda: protocol.status
 
 
-# --- BlackSheep ----------------------------------------------------------------
-async def bs_pass(request, handler):
+async def blacksheep_middleware(request, handler):
     return await handler(request)
 
 
-def bs_apps() -> dict:
-    # см. rapis_apps: у каждого сценария своё приложение
+def blacksheep_apps() -> dict:
     apps = {}
 
-    app = Application(router=BSRouter())
+    app = Application(router=BlackSheepRouter())
 
     @app.router.get("/")
     async def empty() -> None: ...
 
     apps["empty"] = app
 
-    app = Application(router=BSRouter())
+    app = Application(router=BlackSheepRouter())
 
     @app.router.get("/items/{item_id}")
     async def item(item_id: int) -> None: ...
 
     apps["item"] = app
 
-    app = Application(router=BSRouter())
+    app = Application(router=BlackSheepRouter())
 
     @app.router.get("/query")
     async def query(skip: int = 0, limit: int = 10) -> None: ...
 
     apps["query"] = app
 
-    app = Application(router=BSRouter())
+    app = Application(router=BlackSheepRouter())
 
     @app.router.get("/query6")
     async def query6(
@@ -286,60 +206,57 @@ def bs_apps() -> dict:
 
     apps["query6"] = app
 
-    app = Application(router=BSRouter())
+    app = Application(router=BlackSheepRouter())
 
     @app.router.get("/search")
     async def search(q: str = "", page: int = 1) -> None: ...
 
     apps["search"] = app
 
-    for k in (50, 200):
-        apps[f"dyn{k}"] = app = Application(router=BSRouter())
-        for i in range(k):
+    for route_count in (50, 200):
+        app = Application(router=BlackSheepRouter())
+        for index in range(route_count):
 
-            @app.router.get(f"/r{i}/{{item_id}}")
-            async def h(item_id: int) -> None: ...
+            @app.router.get(f"/r{index}/{{item_id}}")
+            async def dynamic_item(item_id: int) -> None: ...
 
-    for k in (1, 3, 5):
-        apps[f"mw{k}"] = app = Application(router=BSRouter())
-        app.middlewares.extend(bs_pass for _ in range(k))
+        apps[f"dyn{route_count}"] = app
+
+    for layers in (1, 3, 5):
+        app = Application(router=BlackSheepRouter())
+        app.middlewares.extend(blacksheep_middleware for _ in range(layers))
         app.router.get("/")(empty)
+        apps[f"mw{layers}"] = app
     return apps
 
 
-# --- Litestar ------------------------------------------------------------------
-def pass_asgi(app):  # самый лёгкий вид middleware в Litestar
+def litestar_middleware(app):
     async def middleware(scope, receive, send):
         await app(scope, receive, send)
 
     return middleware
 
 
-def ls_apps() -> dict:
-    # см. rapis_apps: у каждого сценария своё приложение
-    def dyn_handlers(k: int) -> list:
-        out = []
-        for i in range(k):
+def litestar_apps() -> dict:
+    def dynamic_handlers(route_count: int) -> list:
+        handlers = []
+        for index in range(route_count):
 
-            async def h(item_id: int) -> None: ...
-
-            out.append(
-                get(f"/r{i}/{{item_id:int}}", status_code=204, name=f"r{i}")(h)
+            @get(
+                f"/r{index}/{{item_id:int}}", status_code=204, name=f"r{index}"
             )
-        return out
+            async def dynamic_item(item_id: int) -> None: ...
 
-    def empty_handler() -> list:
+            handlers.append(dynamic_item)
+        return handlers
+
+    def empty_routes() -> list:
         @get("/", status_code=204)
         async def empty() -> None: ...
 
         return [empty]
 
-    apps = {}
-
-    @get("/", status_code=204)
-    async def empty() -> None: ...
-
-    apps["empty"] = Litestar([empty], openapi_config=None)
+    apps = {"empty": Litestar(empty_routes(), openapi_config=None)}
 
     @get("/items/{item_id:int}", status_code=204)
     async def item(item_id: int) -> None: ...
@@ -368,17 +285,20 @@ def ls_apps() -> dict:
 
     apps["search"] = Litestar([search], openapi_config=None)
 
-    for k in (50, 200):
-        apps[f"dyn{k}"] = Litestar(dyn_handlers(k), openapi_config=None)
-    for k in (1, 3, 5):
-        apps[f"mw{k}"] = Litestar(
-            empty_handler(), openapi_config=None, middleware=[pass_asgi] * k
+    for route_count in (50, 200):
+        apps[f"dyn{route_count}"] = Litestar(
+            dynamic_handlers(route_count), openapi_config=None
+        )
+    for layers in (1, 3, 5):
+        apps[f"mw{layers}"] = Litestar(
+            empty_routes(),
+            openapi_config=None,
+            middleware=[litestar_middleware] * layers,
         )
     return apps
 
 
-# --- FastAPI -------------------------------------------------------------------
-class PassASGI:  # чистая ASGI-middleware, самый быстрый вид в FastAPI
+class FastAPIMiddleware:
     def __init__(self, app) -> None:
         self.app = app
 
@@ -386,35 +306,34 @@ class PassASGI:  # чистая ASGI-middleware, самый быстрый ви�
         await self.app(scope, receive, send)
 
 
-def fa_apps() -> dict:
-    def new() -> FastAPI:  # без /docs и /openapi.json, как и у остальных
+def fastapi_apps() -> dict:
+    def new_app() -> FastAPI:
         return FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
-    # см. rapis_apps: у каждого сценария своё приложение
     apps = {}
 
-    app = new()
+    app = new_app()
 
     @app.get("/", status_code=204)
     async def empty() -> None: ...
 
     apps["empty"] = app
 
-    app = new()
+    app = new_app()
 
     @app.get("/items/{item_id}", status_code=204)
     async def item(item_id: int) -> None: ...
 
     apps["item"] = app
 
-    app = new()
+    app = new_app()
 
     @app.get("/query", status_code=204)
     async def query(skip: int = 0, limit: int = 10) -> None: ...
 
     apps["query"] = app
 
-    app = new()
+    app = new_app()
 
     @app.get("/query6", status_code=204)
     async def query6(
@@ -423,30 +342,69 @@ def fa_apps() -> dict:
 
     apps["query6"] = app
 
-    app = new()
+    app = new_app()
 
     @app.get("/search", status_code=204)
     async def search(q: str = "", page: int = 1) -> None: ...
 
     apps["search"] = app
 
-    for k in (50, 200):
-        apps[f"dyn{k}"] = app = new()
-        for i in range(k):
+    for route_count in (50, 200):
+        app = new_app()
+        for index in range(route_count):
 
-            async def h(item_id: int) -> None: ...
+            async def dynamic_item(item_id: int) -> None: ...
 
-            app.get(f"/r{i}/{{item_id}}", status_code=204)(h)
-    for k in (1, 3, 5):
-        apps[f"mw{k}"] = app = new()
-        for _ in range(k):
-            app.add_middleware(PassASGI)
+            app.get(f"/r{index}/{{item_id}}", status_code=204)(dynamic_item)
+
+        apps[f"dyn{route_count}"] = app
+
+    for layers in (1, 3, 5):
+        app = new_app()
+        for _ in range(layers):
+            app.add_middleware(FastAPIMiddleware)
         app.get("/", status_code=204)(empty)
+        apps[f"mw{layers}"] = app
     return apps
 
 
-# --- ASGI: каждый запрос получает свой scope, как от сервера ---------------------
-def asgi_scope(path: str, qs: str) -> dict:
+ASGI_FACTORIES = {
+    "BlackSheep": blacksheep_apps,
+    "Litestar": litestar_apps,
+    "FastAPI": fastapi_apps,
+}
+VARIANTS = (RAPIS, RAPIS_NO_C, *ASGI_FACTORIES)
+
+
+def select_query_parser(variant: str) -> None:
+    rapis.types.parse_query = (
+        python_parse_query if variant == RAPIS_NO_C else NATIVE_QUERY
+    )
+
+
+def print_versions(*extra: str) -> None:
+    packages = (
+        "msgspec",
+        "blacksheep",
+        "litestar",
+        "fastapi",
+        "starlette",
+        *extra,
+    )
+    versions = ", ".join(f"{name} {version(name)}" for name in packages)
+    print(f"Python {sys.version.split()[0]}, {versions}")
+    if NATIVE_QUERY is python_parse_query:
+        print("rapis C module is not built: both rapis columns are the same")
+
+
+def print_table(title: str, rows: list, number_format: str) -> None:
+    print(f"\n{title:26}" + "".join(f"{name:>17}" for name in VARIANTS))
+    for label, results in rows:
+        values = (format(results[name], number_format) for name in VARIANTS)
+        print(f"{label:26}" + "".join(f"{value:>17}" for value in values))
+
+
+def asgi_scope(path: str, query: str) -> dict:
     return {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
@@ -456,7 +414,7 @@ def asgi_scope(path: str, qs: str) -> dict:
         "path": path,
         "raw_path": path.encode(),
         "root_path": "",
-        "query_string": qs.encode(),
+        "query_string": query.encode(),
         "headers": [(b"host", b"127.0.0.1")],
         "client": ("127.0.0.1", 50000),
         "server": ("127.0.0.1", 8000),
@@ -465,170 +423,161 @@ def asgi_scope(path: str, qs: str) -> dict:
 
 def asgi_caller(app):
     message = {"type": "http.request", "body": b"", "more_body": False}
-    status = {}
+    response_state = {}
 
     async def receive() -> dict:
         return message
 
-    async def send(m: dict) -> None:
-        if m["type"] == "http.response.start":
-            status["s"] = m["status"]
+    async def send(response: dict) -> None:
+        if response["type"] == "http.response.start":
+            response_state["status"] = response["status"]
 
     async def call(template) -> None:
         scope = template.copy()
         scope["state"] = {}
         await app(scope, receive, send)
 
-    return call, lambda: status.get("s")
+    return call, lambda: response_state.get("status")
 
 
-def scopes(path: str, qs: str) -> tuple[list, list]:
-    # разные id, как в настоящем трафике: иначе отвечает кеш маршрутов
-    # (у BlackSheep lru_cache на 1200 путей), а не сама маршрутизация
-    if "{id}" not in path:
-        return (
-            [
-                SimpleNamespace(
-                    method="GET", path=path, query_string=qs, headers={}
-                )
-            ]
-            * N,
-            [asgi_scope(path, qs)] * N,
+def build_scopes(scenario: Scenario) -> tuple[list, list]:
+    def rsgi_scope(path: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            method="GET", path=path, query_string=scenario.query, headers={}
         )
-    paths = [path.format(id=i) for i in range(N)]
+
+    if "{id}" not in scenario.path:
+        return (
+            [rsgi_scope(scenario.path)] * REQUESTS_PER_BATCH,
+            [asgi_scope(scenario.path, scenario.query)] * REQUESTS_PER_BATCH,
+        )
+
+    # Reusing a single URL would measure route cache hits.
+    paths = [scenario.path.format(id=i) for i in range(REQUESTS_PER_BATCH)]
     return (
-        [
-            SimpleNamespace(method="GET", path=p, query_string=qs, headers={})
-            for p in paths
-        ],
-        [asgi_scope(p, qs) for p in paths],
+        [rsgi_scope(path) for path in paths],
+        [asgi_scope(path, scenario.query) for path in paths],
     )
 
 
-# --- замер ---------------------------------------------------------------------
+class Run(NamedTuple):
+    call: Callable[..., Awaitable[None]]
+    status: Callable[[], int | None]
+    scopes: list
+
+
+class PreparedScenario(NamedTuple):
+    name: str
+    runs: dict[str, Run]
+    rsgi_scopes: list
+    asgi_scopes: list
+
+
+def prepare_scenario(scenario: Scenario, apps: dict) -> PreparedScenario:
+    rsgi_scopes, asgi_scopes = build_scopes(scenario)
+    runs = {}
+    for variant in VARIANTS:
+        app = apps[variant][scenario.app_key]
+        if variant in ASGI_FACTORIES:
+            runs[variant] = Run(*asgi_caller(app), asgi_scopes)
+        else:
+            runs[variant] = Run(*rsgi_caller(app), rsgi_scopes)
+    return PreparedScenario(scenario.name, runs, rsgi_scopes, asgi_scopes)
+
+
 async def noop(_scope) -> None:
     pass
 
 
-async def scope_copy(template) -> None:  # копия scope без приложения
+async def copy_scope(template: dict) -> None:
     scope = template.copy()
     scope["state"] = {}
 
 
-async def batch(fn, scopes: list) -> float:
-    for scope in scopes[:WARM]:
-        await fn(scope)
-    pc = time.perf_counter_ns
-    t0 = pc()
+async def time_batch(call: Callable, scopes: list) -> float:
+    for scope in scopes[:WARMUP_REQUESTS]:
+        await call(scope)
+    clock = time.perf_counter_ns
+    start = clock()
     for scope in scopes:
-        await fn(scope)
-    return (pc() - t0) / len(scopes)
+        await call(scope)
+    return (clock() - start) / len(scopes)
 
 
-def use(variant: str) -> None:
-    rapis.types.parse_query = (
-        PYTHON_QUERY if variant == RAPIS_NO_C else NATIVE_QUERY
-    )
-
-
-def table(title: str, rows: list, fmt, variants: tuple[str, ...]) -> None:
-    print(f"\n{title:26}" + "".join(f"{v:>17}" for v in variants))
-    for name, cells in rows:
-        print(f"{name:26}" + "".join(f"{fmt(cells[v]):>17}" for v in variants))
-
-
-async def main(compare_004: bool) -> None:
-    print(
-        f"Python {sys.version.split()[0]}, "
-        + ", ".join(
-            f"{p} {version(p)}"
-            for p in (
-                "msgspec",
-                "blacksheep",
-                "litestar",
-                "fastapi",
-                "starlette",
-            )
-        )
-    )
-    if NATIVE_QUERY is PYTHON_QUERY:
-        print(
-            "rapis C module is not built: both rapis 0.1 columns are the same"
-        )
-    legacy = {RAPIS_004: rapis004_apps()} if compare_004 else {}
-    rapis_built = rapis_apps()
-    built = {
-        RAPIS: rapis_built,
-        RAPIS_NO_C: rapis_built,
-        **legacy,
-        "BlackSheep": bs_apps(),
-        "Litestar": ls_apps(),
-        "FastAPI": fa_apps(),
+async def prepare_benchmarks() -> list[PreparedScenario]:
+    rapis_by_scenario = rapis_apps()
+    apps = {
+        RAPIS: rapis_by_scenario,
+        RAPIS_NO_C: rapis_by_scenario,
+        **{name: factory() for name, factory in ASGI_FACTORIES.items()},
     }
-    variants = tuple(built)
-    for app in built["BlackSheep"].values():
+    for app in apps["BlackSheep"].values():
         await app.start()
-    scenarios = []
-    for name, key, path, qs in SCENARIOS:
-        rsgi_scopes, asgi_scopes = scopes(path, qs)
-        runs = {
-            v: (
-                *(asgi_caller if v in ASGI else rsgi_caller)(built[v][key]),
-                asgi_scopes if v in ASGI else rsgi_scopes,
-            )
-            for v in variants
-        }
-        scenarios.append((name, rsgi_scopes, asgi_scopes, runs))
-    for _, _, _, runs in scenarios:  # прогрев и проверка, что все отвечают 204
-        for v, (call, status, sc) in runs.items():
-            use(v)
-            await batch(call, sc)
-            if status() != 204:
-                print(f"  {v}: status {status()} instead of 204")
-    # объекты, созданные при сборке приложений, не должны попадать в полную
-    # сборку мусора посреди замера
+
+    scenarios = [prepare_scenario(scenario, apps) for scenario in SCENARIOS]
+    for scenario in scenarios:
+        for variant, run in scenario.runs.items():
+            select_query_parser(variant)
+            await time_batch(run.call, run.scopes)
+            if run.status() != 204:
+                print(f"  {variant}: status {run.status()} instead of 204")
+
+    # Keep objects allocated during setup out of timed GC cycles.
     gc.collect()
     gc.freeze()
+    return scenarios
 
-    best, ratios = [], []
-    rng = random.Random(0)
-    for name, rsgi_scopes, asgi_scopes, runs in scenarios:
-        res = {v: [] for v in variants}
-        base, base_asgi = [], []
-        for _ in range(ROUNDS):
-            base.append(await batch(noop, rsgi_scopes))
-            base_asgi.append(await batch(scope_copy, asgi_scopes))
-            for v in rng.sample(variants, len(variants)):
-                use(v)
-                call, _, sc = runs[v]
-                res[v].append(await batch(call, sc))
-        own = {v: min(base_asgi if v in ASGI else base) for v in variants}
-        net = {v: [t - own[v] for t in res[v]] for v in variants}
-        best.append((name, {v: min(net[v]) for v in variants}))
-        ratios.append(
-            (
-                name,
-                {
-                    v: statistics.median(
-                        x / y for x, y in zip(net[v], net[RAPIS])
-                    )
-                    for v in variants
-                },
-            )
+
+async def measure_scenario(
+    scenario: PreparedScenario, rng: random.Random
+) -> tuple[dict, dict]:
+    samples = {variant: [] for variant in VARIANTS}
+    rsgi_baseline, asgi_baseline = [], []
+    for _ in range(ROUNDS):
+        rsgi_baseline.append(await time_batch(noop, scenario.rsgi_scopes))
+        asgi_baseline.append(
+            await time_batch(copy_scope, scenario.asgi_scopes)
         )
-        print(f"  {name}: done", file=sys.stderr)
-    use(RAPIS)
+        for variant in rng.sample(VARIANTS, len(VARIANTS)):
+            select_query_parser(variant)
+            run = scenario.runs[variant]
+            samples[variant].append(await time_batch(run.call, run.scopes))
 
-    table("ns per request, best", best, lambda x: f"{x:.0f}", variants)
-    table("relative to rapis", ratios, lambda x: f"{x:.2f}", variants)
+    # Subtract the fastest baseline for each interface from every round.
+    for variant, times in samples.items():
+        baseline = (
+            asgi_baseline if variant in ASGI_FACTORIES else rsgi_baseline
+        )
+        overhead = min(baseline)
+        samples[variant] = [elapsed - overhead for elapsed in times]
+
+    best = {variant: min(times) for variant, times in samples.items()}
+    ratios = {
+        variant: statistics.median(
+            elapsed / reference
+            for elapsed, reference in zip(times, samples[RAPIS], strict=True)
+        )
+        for variant, times in samples.items()
+    }
+    return best, ratios
+
+
+async def main() -> None:
+    print_versions()
+    scenarios = await prepare_benchmarks()
+    best_times, ratios = [], []
+    rng = random.Random(0)
+    for scenario in scenarios:
+        best, relative = await measure_scenario(scenario, rng)
+        best_times.append((scenario.name, best))
+        ratios.append((scenario.name, relative))
+        print(f"  {scenario.name}: done", file=sys.stderr)
+    select_query_parser(RAPIS)
+
+    print_table("ns per request, best", best_times, ".0f")
+    print_table("relative to rapis", ratios, ".2f")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--compare-0.0.4",
-        dest="compare_004",
-        action="store_true",
-        help="include the optional local rapis 0.0.4 baseline",
-    )
-    asyncio.run(main(parser.parse_args().compare_004))
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    asyncio.run(main())
