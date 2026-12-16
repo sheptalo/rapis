@@ -76,5 +76,7 @@ The C extension is not included in that percentage.
 
 - [Request handling](https://github.com/sheptalo/rapis/blob/main/docs/request-handling.md): argument resolution, responses,
   and scoped middleware.
-- [Benchmarks](https://github.com/sheptalo/rapis/tree/main/benchmarks): in-process comparisons with FastAPI, Litestar, and
-  BlackSheep. They measure framework overhead, not HTTP throughput.
+- [Dishka integration](https://github.com/sheptalo/rapis/tree/main/examples/dishka_integration) shows how to inject an
+  application-scoped dependency into a route handler.
+- [Benchmarks](https://github.com/sheptalo/rapis/tree/main/benchmarks) compare in-process overhead, HTTP latency,
+  and throughput with FastAPI, Litestar, and BlackSheep.
