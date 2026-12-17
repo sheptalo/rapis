@@ -9,8 +9,7 @@ Rapis is a small async HTTP framework for [RSGI](https://github.com/emmett-frame
 It runs on Granian, uses [msgspec](https://msgspec.dev/) for JSON validation
 and serialization.
 
-Rapis is in alpha: APIs may change between releases. The regular Quick Start
-installs a stable release by default; alpha builds are opt-in.
+Rapis is in alpha: APIs may change between releases.
 
 ## Quick start
 
