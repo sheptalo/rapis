@@ -491,6 +491,15 @@ wheels = [
 ]
 
 [[package]]
+name = "multipart"
+version = "1.3.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/de/6c/a9b519ee2a67d3fb650ecfb688f074ce7b92f9fcacc8c70255a00c3edf38/multipart-1.3.2.tar.gz", hash = "sha256:10a06d76a3d07bcc6034a4f11700047102c92d7ce35cff4015a326f2178e8f93", size = 40578, upload-time = "2026-11-28T09:41:16.214Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/56/10/4c10834aa287b33fb2c9af7fe9959c1edb200dbd1d8c25be7403b88d71b2/multipart-1.3.2-py3-none-any.whl", hash = "sha256:434e3760a1548adcdf2e02f0042425e9877338e095c67965a6a3735a5c16c9b1", size = 15634, upload-time = "2026-11-28T09:41:14.004Z" },
+]
+
+[[package]]
 name = "mypy"
 version = "2.4.1"
 source = { registry = "https://pypi.org/simple" }
@@ -720,6 +729,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+multipart = [
+    { name = "multipart" },
+]
 standard = [
     { name = "granian", extra = ["uvloop"] },
 ]
@@ -727,6 +739,7 @@ standard = [
 [package.dev-dependencies]
 dev = [
     { name = "granian" },
+    { name = "multipart" },
     { name = "mypy" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -740,12 +753,14 @@ dev = [
 requires-dist = [
     { name = "granian", extras = ["uvloop"], marker = "extra == 'standard'", specifier = ">=2.7.4" },
     { name = "msgspec", specifier = ">=0.21.1" },
+    { name = "multipart", marker = "extra == 'multipart'", specifier = ">=1.3.2,<2" },
 ]
-provides-extras = ["standard"]
+provides-extras = ["standard", "multipart"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "granian", specifier = ">=2.7.6" },
+    { name = "multipart", specifier = ">=1.3.2,<2" },
     { name = "mypy", specifier = ">=2.4.0" },
     { name = "pre-commit", specifier = ">=4.6.0" },
     { name = "pytest", specifier = ">=9.0.3" },

@@ -8,7 +8,7 @@ from typing import Any, get_type_hints
 
 import msgspec
 
-from rapis.exceptions import BuildError
+from rapis.exceptions import BuildError, HTTPError
 from rapis.responses import method_not_allowed, not_found
 from rapis.router import Router
 from rapis.serializer import json
@@ -107,8 +107,17 @@ def _compile(
     render = serializer.build(
         hints.get("return", inspect.Parameter.empty), spec.status
     )
+    body_parsers = [pr for pr in used if pr.needs_body]
+    body_limit = min(
+        (
+            limit
+            for pr in body_parsers
+            if (limit := getattr(pr, "max_body_size", None)) is not None
+        ),
+        default=None,
+    )
     call = _pipeline(
-        func, _compose(steps), any(pr.needs_body for pr in used), render
+        func, _compose(steps), bool(body_parsers), render, body_limit
     )
     for mw in reversed(inner):
         call = functools.partial(mw, call)
@@ -241,7 +250,8 @@ def _pipeline(
     func: Callable[..., Awaitable[Any]],
     bind: ParserCallable | None,
     needs_body: bool,
-    render: Callable[[Request], Response],
+    render: Callable[[Any], Response],
+    body_limit: int | None = None,
 ) -> Handler:
 
     if bind is None:
@@ -251,6 +261,14 @@ def _pipeline(
             return render(result)
 
         return run_plain
+    if body_limit is not None:
+
+        async def run_bounded(req: Request) -> Response:
+            req.body = await _read_bounded_body(req, body_limit)
+            result = await func(**bind(req))
+            return render(result)
+
+        return run_bounded
     if needs_body:
 
         async def run_body(req: Request) -> Response:
@@ -265,6 +283,15 @@ def _pipeline(
         return render(result)
 
     return run
+
+
+async def _read_bounded_body(req: Request, limit: int) -> bytes:
+    body = bytearray()
+    async for chunk in req.proto:
+        if len(body) + len(chunk) > limit:
+            raise HTTPError(413, "Request body too large")
+        body.extend(chunk)
+    return bytes(body)
 
 
 def build_dispatch(router: "Router") -> Callable[[Request], Handler]:

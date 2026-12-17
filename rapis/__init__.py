@@ -1,6 +1,7 @@
 from rapis.app import App
 from rapis.exceptions import BuildError, HTTPError
 from rapis.middleware import CORSMiddleware, GZipMiddleware
+from rapis.multipart import MultipartParser, UploadFile
 from rapis.parser import MsgSpecParser
 from rapis.responses import json_response
 from rapis.router import Router
@@ -26,12 +27,14 @@ __all__ = [
     "Handler",
     "Middleware",
     "MsgSpecParser",
+    "MultipartParser",
     "Param",
     "Parser",
     "Request",
     "Response",
     "Router",
     "Serializer",
+    "UploadFile",
     "json",
     "json_response",
 ]

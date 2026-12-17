@@ -1,6 +1,12 @@
 import inspect
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -37,7 +43,7 @@ class HttpProtocol(Protocol):
     """
 
     async def __call__(self) -> bytes: ...
-    def __aiter__(self) -> Any: ...
+    def __aiter__(self) -> AsyncIterator[bytes]: ...
     async def client_disconnect(self) -> None: ...
     def response_empty(self, status: int, headers: Headers) -> None: ...
     def response_str(
@@ -172,10 +178,13 @@ class Parser:
     `build(params)` runs during route compilation with only the parameters
     assigned to this parser. Return a synchronous callable that accepts a
     `Request` and returns a dict of keyword arguments for the handler.
+    Body parsers can set `max_body_size` to limit bytes while reading;
+    the smallest limit among the route's body parsers applies.
     """
 
     fields: Sequence[str] | None
     needs_body: bool
+    max_body_size: int | None = None
 
     def __call__[F: Callable[..., Any]](self, func: F) -> F:
         func.__dict__.setdefault(PARSER_LITERAL, []).append(self)
