@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rapis"
-version = "0.2.0a1"
-description = "Minimalistic web framework"
+version = "0.2.0"
+description = "Rapis is a small async Python HTTP framework for Granian’s RSGI interface."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
