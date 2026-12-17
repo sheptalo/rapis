@@ -3,6 +3,7 @@ import gzip
 import json
 import logging
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import msgspec
 import pytest
@@ -10,7 +11,7 @@ import pytest
 from rapis import App, CORSMiddleware, GZipMiddleware, MsgSpecParser, Router
 from rapis.exceptions import HTTPError
 from rapis.responses import json_response
-from rapis.types import Handler, Request, Response
+from rapis.types import Handler, HttpProtocol, Request, Response
 
 
 class Proto:
@@ -153,6 +154,32 @@ def test_star_method_accepts_any_method() -> None:
     async def any_method() -> None: ...
 
     assert call(App(router), "PATCH", "/any").status == 204
+
+
+def test_query_parser_binds_keyword_only_arguments_per_request() -> None:
+    router = Router()
+    router.parser = MsgSpecParser()
+
+    @router.get("/")
+    async def add(a: int, *, b: int = 1) -> int:
+        return a + b
+
+    app = App(router)
+    assert call(app, query="b=4&a=3").payload == b"7"
+    assert call(app, query="a=8").payload == b"9"
+
+
+def test_query_and_body_parsers_combine_arguments() -> None:
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser()
+    @MsgSpecParser("body", fields=("quantity",))
+    async def total(price: int, quantity: int) -> int:
+        return price * quantity
+
+    proto = call(App(router), "POST", query="price=5", body=b'{"quantity":3}')
+    assert (proto.status, proto.payload) == (200, b"15")
 
 
 def test_query_validation_error_is_400() -> None:
@@ -377,6 +404,28 @@ def test_mapping_is_the_same_with_and_without_outer(outer: bool) -> None:
     assert call(app, path="/http").payload == b'{"detail":"conflict"}'
     assert call(app, path="/missing").payload == b'{"detail":"Not Found"}'
     assert call(app, path="/crash").status == 500
+
+
+def test_empty_state_keeps_its_identity_within_one_request() -> None:
+    request = Request(SimpleNamespace(), Mock(spec=HttpProtocol))
+    state = request.state
+    assert request.state is state
+    state["user"] = "alice"
+    assert request.state["user"] == "alice"
+    assert Request(SimpleNamespace(), Mock(spec=HttpProtocol)).state == {}
+    state.clear()
+    assert request.state is state
+
+
+def test_request_state_can_be_supplied_and_replaced() -> None:
+    scope, proto = SimpleNamespace(), Mock(spec=HttpProtocol)
+    state = {"user": "alice"}
+    request = Request(scope, proto, state=state)
+    assert request.state is state
+    assert Request(scope, proto, {}, state).state is state
+    request.state = {}
+    assert request.state == {}
+    assert state == {"user": "alice"}
 
 
 def test_nested_routes_inherit_parser_and_middleware() -> None:

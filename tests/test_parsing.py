@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl
 import pytest
 
 from rapis import App, BuildError, CORSMiddleware, MsgSpecParser, Router
+from rapis._build import _group_index
 from rapis._query import parse_query as python_parse_query
 from rapis.types import parse_query
 
@@ -92,9 +93,45 @@ def test_dynamic_routes_first_registered_wins() -> None:
     assert call(app, "GET", "/nope")[0] == 404
 
 
+def test_group_index_prefers_balanced_literal_segments() -> None:
+    paths = [
+        f"/v{i % 2}/{{team}}/r{i % 8}/file{i}-{{id}}".split("/")
+        for i in range(32)
+    ]
+    # Eight groups of four. The more varied file names contain parameters.
+    assert _group_index(paths, 1) == 3
+
+
+@pytest.mark.parametrize(("shared", "expected"), [(1, 1), (12, 2)])
+def test_group_index_accounts_for_shared_prefixes(
+    shared: int, expected: int
+) -> None:
+    paths = []
+    for i in range(32):
+        prefix = "{lang}" if i < shared else f"lang{i}"
+        paths.append(f"/{prefix}/section{i % 4}/file{i}-{{id}}".split("/"))
+    # Each prefix group must also check every route starting with {lang}.
+    assert _group_index(paths, 1) == expected
+
+
+@pytest.mark.parametrize("versions", [4, 32])
+def test_group_index_keeps_prefix_when_it_is_as_selective(
+    versions: int,
+) -> None:
+    paths = [
+        f"/v{i % versions}/{{team}}/r{i // 8}/{{id}}".split("/")
+        for i in range(32)
+    ]
+    assert _group_index(paths, 1) == 1
+
+
 def test_grouped_routes_keep_registration_order() -> None:
     # от 32 динамических маршрутов поиск идёт по группам
     router = Router(prefix="/api")
+
+    @router.get("/early/{page}")
+    async def early(page: str) -> list[str]:
+        return ["early", page]
 
     @router.get("/{lang}/home")
     async def home(lang: str) -> list[str]:
@@ -110,12 +147,70 @@ def test_grouped_routes_keep_registration_order() -> None:
         router.get(f"/r{i}/{{x}}")(item(i))
 
     app = App(router)
+    assert call(app, "GET", "/api/early/home") == (200, b'["early","home"]')
     assert call(app, "GET", "/api/r7/home") == (200, b'["home","r7"]')
     assert call(app, "GET", "/api/r7/42") == (200, b'["r7","42"]')
     assert call(app, "GET", "/api/r39/5") == (200, b'["r39","5"]')
     assert call(app, "GET", "/api/zz/home") == (200, b'["home","zz"]')
     assert call(app, "GET", "/api/zz/42")[0] == 404
     assert call(app, "GET", "/other/r7/42")[0] == 404
+
+
+@pytest.mark.parametrize("size", [4, 31, 32, 65])
+def test_nested_routes_keep_path_and_method_priority(size: int) -> None:
+    root = Router(prefix="/api")
+    teams = Router(prefix="/teams/{team}")
+    root.include_router(teams)
+
+    @teams.get("")
+    async def team_root(team: str) -> str:
+        return team
+
+    @teams.get("/")
+    async def slash(team: str) -> str:
+        return f"{team}/"
+
+    @teams.get("/docs/{doc}.json")
+    async def document(team: str, doc: str) -> list[str]:
+        return ["json", team, doc]
+
+    @teams.route("/docs/{name}")
+    async def fallback(team: str, name: str) -> list[str]:
+        return ["any", team, name]
+
+    @teams.post("/docs/{name}")
+    async def create(team: str, name: str) -> list[str]:
+        return ["post", team, name]
+
+    @root.get("/teams/a/docs/fixed.json")
+    async def fixed() -> str:
+        return "fixed"
+
+    for i in range(size - 4):
+        teams.get(f"/section{i}")(team_root)
+
+    app = App(root)
+    assert call(app, "GET", "/api/teams/a") == (200, b'"a"')
+    assert call(app, "GET", "/api/teams/a/") == (200, b'"a/"')
+    assert call(app, "GET", "/api/teams/a/docs/fixed.json") == (
+        200,
+        b'"fixed"',
+    )
+    assert call(app, "GET", "/api/teams/long/docs/x.json") == (
+        200,
+        b'["json","long","x"]',
+    )
+    # The first matching path owns the 405, even if a later path accepts POST.
+    assert call(app, "POST", "/api/teams/a/docs/x.json")[0] == 405
+    assert call(app, "POST", "/api/teams/a/docs/x")[1] == b'["post","a","x"]'
+    assert call(app, "PUT", "/api/teams/a/docs/x")[1] == b'["any","a","x"]'
+    assert call(app, "GET", "/api/teams/a/missing")[0] == 404
+    assert call(app, "GET", "/api")[0] == 404
+    if size > 4:
+        assert call(app, "GET", f"/api/teams/b/section{size - 5}") == (
+            200,
+            b'"b"',
+        )
 
 
 def test_repeated_path_param_is_rejected() -> None:
