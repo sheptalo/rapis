@@ -1,9 +1,10 @@
 import functools
 import inspect
-import os
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass
+from itertools import zip_longest
 from typing import Any, get_type_hints
 
 import msgspec
@@ -101,7 +102,7 @@ def _compile(
     if state_names:
         steps.append(_put_state(state_names))
     used = [pr for pr in parsers if per_parser[id(pr)]]
-    steps += [_put_parsed(pr.build(per_parser[id(pr)])) for pr in used]
+    parsed = [pr.build(per_parser[id(pr)]) for pr in used]
 
     serializer = getattr(func, SERIALIZER_LITERAL, default_serializer) or json
     render = serializer.build(
@@ -116,9 +117,8 @@ def _compile(
         ),
         default=None,
     )
-    call = _pipeline(
-        func, _compose(steps), bool(body_parsers), render, body_limit
-    )
+    bind = _compose(steps, parsed)
+    call = _pipeline(func, bind, bool(body_parsers), render, body_limit)
     for mw in reversed(inner):
         call = functools.partial(mw, call)
     return full_path, spec.methods, _Route(call, name)
@@ -195,9 +195,9 @@ def _put_path(params: Sequence[Param]) -> Step:
             raw = pp[n]
             if is_int:
                 if not (
-                    raw.isdigit()
-                    and raw.isascii()
-                    and (raw == "0" or raw[0] != "0")
+                    raw.isascii()
+                    and raw.isdecimal()
+                    and (raw[0] != "0" or raw == "0")
                 ):
                     slow(req, kw)
                     return
@@ -210,8 +210,9 @@ def _put_path(params: Sequence[Param]) -> Step:
 
 def _put_state(names: list[str]) -> Step:
     def step(req: Request, kw: dict[str, Any]) -> None:
+        state = req.state
         for n in names:
-            kw[n] = req.state[n]
+            kw[n] = state[n]
 
     return step
 
@@ -223,7 +224,13 @@ def _put_parsed(parse: ParserCallable) -> Step:
     return step
 
 
-def _compose(steps: Sequence[Step]) -> ParserCallable | None:
+def _compose(
+    sources: Sequence[Step], parsers: Sequence[ParserCallable]
+) -> ParserCallable | None:
+    if not sources and len(parsers) == 1:
+        return parsers[0]
+
+    steps = (*sources, *map(_put_parsed, parsers))
     if not steps:
         return None
     if len(steps) == 1:
@@ -235,7 +242,6 @@ def _compose(steps: Sequence[Step]) -> ParserCallable | None:
             return kw
 
         return bind_one
-    steps = tuple(steps)
 
     def bind(req: Request) -> dict[str, Any]:
         kw: dict[str, Any] = {}
@@ -337,40 +343,88 @@ def _alternation(routes: Iterable[tuple[str, dict[str, Any]]]) -> Matcher:
     return re.compile("|".join(alternatives) or "(?!)").fullmatch, by_last
 
 
+def _group_index(parts: list[list[str]], first: int) -> int:
+    # Estimate the total candidates for one hit per route. Each group of n
+    # contributes n², and shared patterns participate in every lookup.
+    counts = Counter(row[first] for row in parts if "{" not in row[first])
+    shared = len(parts) - counts.total()
+    cost = sum(n * n for n in counts.values()) + shared * len(parts)
+    if cost == len(parts):
+        return first
+    best = first
+    for index, column in enumerate(zip_longest(*parts)):
+        # A deeper split is safe only when every present segment is literal.
+        # None denotes a shorter path, distinct from a trailing slash ("").
+        if any(part is not None and "{" in part for part in column):
+            continue
+        score = sum(n * n for n in Counter(column).values())
+        if score < cost:
+            best, cost = index, score
+    return best
+
+
+def _group_routes(
+    dynamic: dict[str, dict[str, Any]],
+) -> tuple[int, int | None, dict[str | None, Matcher], Matcher]:
+    paths = [path.split("/") for path in dynamic]
+    first = start = 0
+    for column in zip(*paths, strict=False):
+        if "{" in column[0] or len(set(column)) > 1:
+            break
+        first += 1
+        start += len(column[0]) + 1
+    index = _group_index(paths, first)
+    buckets: dict[str | None, list[tuple[str, dict[str, Any]]]] = {}
+    shared = []
+    for parts, route in zip(paths, dynamic.items(), strict=True):
+        key = parts[index] if index < len(parts) else None
+        if key is not None and "{" in key:
+            shared.append(route)
+        else:
+            buckets.setdefault(key, []).append(route)
+
+    if shared:
+        # Merge overlapping templates in registration order.
+        order = {path: i for i, path in enumerate(dynamic)}
+        for routes in buckets.values():
+            routes.extend(shared)
+            routes.sort(key=lambda route: order[route[0]])
+    groups = {key: _alternation(routes) for key, routes in buckets.items()}
+    offset = start if index == first else None
+    return index, offset, groups, _alternation(shared)
+
+
 def _dispatcher(
     static: dict[str, dict[str, Any]], dynamic: dict[str, dict[str, Any]]
 ) -> Callable[[Request], Handler]:
-    groups: dict[str, Matcher] = {}
-    ungrouped = _alternation(dynamic.items())
-    start = 0
     if len(dynamic) >= _GROUPS_FROM:
-        common = os.path.commonprefix(list(dynamic)).partition("{")[0]
-        start = common.rfind("/") + 1
-        keyed = [
-            (full_path[start:].partition("/")[0], (full_path, table))
-            for full_path, table in dynamic.items()
-        ]
-        groups = {
-            key: _alternation(r for k, r in keyed if k == key or "{" in k)
-            for key in {k for k, _ in keyed if "{" not in k}
-        }
-        ungrouped = _alternation(r for k, r in keyed if "{" in k)
+        index, start, groups, ungrouped = _group_routes(dynamic)
+    else:
+        index, start = 0, None
+        groups = {}
+        ungrouped = _alternation(dynamic.items())
 
     def resolve(req: Request) -> Handler:
         scope = req.scope
         path = scope.path
         table = static.get(path)
         if table is None:
-            match, by_last = (
-                groups.get(path[start : path.find("/", start)], ungrouped)
-                if groups
-                else ungrouped
-            )
+            if not groups:
+                match, by_last = ungrouped
+            elif start is not None:
+                # A literal before the first parameter always ends in "/".
+                match, by_last = groups.get(
+                    path[start : path.find("/", start)], ungrouped
+                )
+            else:
+                parts = path.split("/", index + 1)
+                key = parts[index] if index < len(parts) else None
+                match, by_last = groups.get(key, ungrouped)
             found = match(path)
             if found is None:
                 return not_found
             table, params = by_last[found.lastindex]
-            req.path_params = {name: found.group(i) for name, i in params}
+            req.path_params = {name: found[i] for name, i in params}
         handler: Handler | None = table.get(scope.method) or table.get("*")
         if handler is None:
             allow = ", ".join(sorted(table))
