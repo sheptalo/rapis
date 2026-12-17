@@ -87,3 +87,45 @@ Use `root.outer_middlewares` instead to wrap dispatch itself, including
 `Accept-Encoding`. By default it compresses bodies of at least 1,000
 bytes at gzip level 5. Eligible responses include `Vary: Accept-Encoding`
 even when sent without compression, so caches can distinguish them.
+
+## Multipart forms and file uploads
+
+Install `rapis[standard,multipart]`, then use `MultipartParser` on a
+route that accepts `multipart/form-data`:
+
+```python
+from rapis import App, MultipartParser, Router, UploadFile
+
+router = Router()
+
+
+@router.post("/upload")
+@MultipartParser()
+async def upload(title: str, file: UploadFile) -> dict:
+    return {"title": title, "bytes": len(file.data)}
+
+
+app = App(router)
+```
+
+With the app running:
+
+```bash
+curl -F 'title=Notes' -F 'file=@notes.txt' http://127.0.0.1:8000/upload
+```
+
+Text fields are decoded as UTF-8 by default (or using their part's
+declared charset) and converted to the handler's annotated types. Use
+`list[str]` or `list[UploadFile]` for repeated names. Duplicate values
+for a scalar parameter return 400; absent optional parameters keep their
+defaults. This parser can be combined with a query parser by assigning
+explicit `fields` to one of them.
+
+`UploadFile` exposes `filename`, `content_type` (which may be `None`),
+and `data` as bytes. The filename and content type are client-supplied;
+do not trust them as a path or proof of the file format. Rapis does not
+write uploaded files to disk. The body is buffered in memory, with an
+8 MiB total body limit and a 100-part limit by default. Change these
+per parser with `max_body_size` (bytes) and `max_parts`. The app returns
+413 when a limit is exceeded, 415 for other media types, and 400 for
+malformed forms or invalid field values.
