@@ -70,3 +70,20 @@ app = App(root)
 ```
 
 A middleware should return a `Response` instead of raising. If it raises, its own code after `await handler(request)` is skipped, so CORS, for example, cannot add headers to that error; the app still turns the exception into a response (`HTTPError` mapping) or a `500`. Errors raised deeper, in handlers or in inner middlewares, are already responses by the time an outer middleware sees them, so outer middlewares decorate them as usual.
+
+### Response compression
+
+Gzip is opt-in. To enable it for a router and its children, register
+the middleware before building the app:
+
+```python
+from rapis import GZipMiddleware
+
+root.middlewares.append(GZipMiddleware())
+```
+
+Use `root.outer_middlewares` instead to wrap dispatch itself, including
+404s. The middleware runs after serialization and checks the request's
+`Accept-Encoding`. By default it compresses bodies of at least 1,000
+bytes at gzip level 5. Eligible responses include `Vary: Accept-Encoding`
+even when sent without compression, so caches can distinguish them.

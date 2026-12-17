@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import logging
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ from types import SimpleNamespace
 import msgspec
 import pytest
 
-from rapis import App, CORSMiddleware, MsgSpecParser, Router
+from rapis import App, CORSMiddleware, GZipMiddleware, MsgSpecParser, Router
 from rapis.exceptions import HTTPError
 from rapis.responses import json_response
 from rapis.types import Handler, Request, Response
@@ -487,3 +488,173 @@ def test_float_path_parameter_uses_typed_conversion() -> None:
     assert proto.status == 200
     assert json.loads(proto.payload) == {"value": 2.5}
     assert call(app, path="/not-a-float").status == 400
+
+
+def test_gzip_middleware_compresses_serialized_json() -> None:
+    router = Router()
+    router.middlewares.append(GZipMiddleware())
+    data = {"message": "a" * 1000}
+
+    @router.get("/")
+    async def handler() -> dict[str, str]:
+        return data
+
+    app = App(router)
+    compressed = call(app, headers={"accept-encoding": "gzip, br"})
+    plain = call(app)
+    assert compressed.status == plain.status == 200
+    assert json.loads(plain.payload) == data
+    assert gzip.decompress(compressed.payload) == plain.payload
+    assert dict(compressed.headers) == {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "content-length": str(len(compressed.payload)),
+        "vary": "Accept-Encoding",
+    }
+    assert dict(plain.headers)["vary"] == "Accept-Encoding"
+    assert "content-encoding" not in dict(plain.headers)
+
+
+@pytest.mark.parametrize(
+    ("accept_encoding", "compressed"),
+    [
+        ("gzip;q=0, *;q=1", False),
+        ("br", False),
+        ("xgzip", False),
+        ("gzip;q=2", False),
+        ("gzip;q=invalid", False),
+        ("gzip;foo=1", False),
+        ("gzip;q=nan", False),
+        ("gzip;q=0.1", True),
+        ("GZIP; Q = 0.1", True),
+        ("br, *;q=0.25", True),
+    ],
+)
+def test_gzip_negotiates_accept_encoding(
+    accept_encoding: str, compressed: bool
+) -> None:
+    router = Router()
+    router.outer_middlewares.append(GZipMiddleware(minimum_size=4))
+
+    @router.get("/")
+    async def handler() -> Response:
+        return Response(body=b"data")
+
+    proto = call(App(router), headers={"accept-encoding": accept_encoding})
+    headers = dict(proto.headers)
+    assert headers["vary"] == "Accept-Encoding"
+    if compressed:
+        assert headers["content-encoding"] == "gzip"
+        assert gzip.decompress(proto.payload) == b"data"
+    else:
+        assert "content-encoding" not in headers
+        assert proto.payload == b"data"
+
+
+@pytest.mark.parametrize(
+    ("method", "status", "headers", "body"),
+    [
+        ("GET", 200, [], b"abc"),
+        ("GET", 200, [], b""),
+        ("GET", 103, [], b"body"),
+        ("GET", 204, [], b"body"),
+        ("GET", 205, [], b"body"),
+        ("GET", 206, [], b"body"),
+        ("GET", 304, [], b"body"),
+        ("HEAD", 200, [], b"body"),
+        ("GET", 200, [("Content-Encoding", "br")], b"body"),
+        ("GET", 200, [("Content-Range", "bytes 0-3/10")], b"body"),
+        ("GET", 200, [("Cache-Control", "public, No-Transform")], b"body"),
+        ("GET", 200, [("Content-Type", "Text/Event-Stream; x=y")], b"body"),
+        ("GET", 200, [("Content-Digest", "sha-256=:abcd:")], b"body"),
+    ],
+)
+def test_gzip_leaves_ineligible_responses_unchanged(
+    method: str, status: int, headers: list[tuple[str, str]], body: bytes
+) -> None:
+    router = Router()
+    router.outer_middlewares.append(GZipMiddleware(minimum_size=4))
+
+    @router.route("/", methods=["GET", "HEAD"])
+    async def handler() -> Response:
+        return Response(status, headers, body)
+
+    proto = call(App(router), method, headers={"accept-encoding": "gzip"})
+    assert (proto.status, proto.headers, proto.payload) == (
+        status,
+        headers,
+        body,
+    )
+
+
+@pytest.mark.parametrize(
+    ("vary", "extra_vary"),
+    [
+        ("Origin", ["Accept-Encoding"]),
+        ("Origin, accept-encoding", []),
+        ("*", []),
+    ],
+)
+def test_gzip_preserves_vary_and_does_not_mutate_shared_response(
+    vary: str, extra_vary: list[str]
+) -> None:
+    router = Router()
+    router.middlewares.append(GZipMiddleware(minimum_size=4))
+    shared = Response(
+        201,
+        [("Vary", vary), ("Content-Length", "4"), ("ETag", '"v1"')],
+        b"data",
+    )
+
+    @router.get("/")
+    async def handler() -> Response:
+        return shared
+
+    app = App(router)
+    compressed = call(app, headers={"accept-encoding": "gzip"})
+    plain = call(app)
+    headers = {name.lower(): value for name, value in compressed.headers}
+    assert compressed.status == plain.status == 201
+    assert gzip.decompress(compressed.payload) == plain.payload == b"data"
+    assert headers["content-length"] == str(len(compressed.payload))
+    assert headers["etag"] == 'W/"v1"'
+    assert dict(plain.headers)["ETag"] == '"v1"'
+    assert [v for k, v in compressed.headers if k.lower() == "vary"] == [
+        vary,
+        *extra_vary,
+    ]
+    assert shared.headers == [
+        ("Vary", vary),
+        ("Content-Length", "4"),
+        ("ETag", '"v1"'),
+    ]
+    assert shared.body == b"data"
+
+
+@pytest.mark.parametrize(
+    ("minimum_size", "compresslevel"), [(-1, 5), (1, -1), (1, 10)]
+)
+def test_gzip_rejects_invalid_configuration(
+    minimum_size: int, compresslevel: int
+) -> None:
+    with pytest.raises(ValueError, match="minimum_size|compresslevel"):
+        GZipMiddleware(minimum_size, compresslevel)
+
+
+def test_gzip_reads_repeated_accept_encoding_fields() -> None:
+    class RequestHeaders(dict[str, str]):
+        def get_all(self, name: str) -> list[str]:
+            assert name == "accept-encoding"
+            return ["br", "gzip"]
+
+    router = Router()
+    router.middlewares.append(GZipMiddleware(minimum_size=4))
+
+    @router.get("/")
+    async def handler() -> Response:
+        return Response(body=b"data")
+
+    proto = call(
+        App(router), headers=RequestHeaders({"accept-encoding": "br"})
+    )
+    assert gzip.decompress(proto.payload) == b"data"
