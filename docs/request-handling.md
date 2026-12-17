@@ -59,7 +59,7 @@ async def me(user: str) -> dict:
     return {"user": user}
 
 
-# Methods without a shortcut.
+# Register one handler for more than one HTTP method.
 @api.route("/items/{item_id}", methods=["PUT", "PATCH"])
 async def update_item(item_id: int) -> None:
     # For item 3: 404 {"detail": "item 3 not found"}
@@ -70,6 +70,11 @@ app = App(root)
 ```
 
 A middleware should return a `Response` instead of raising. If it raises, its own code after `await handler(request)` is skipped, so CORS, for example, cannot add headers to that error; the app still turns the exception into a response (`HTTPError` mapping) or a `500`. Errors raised deeper, in handlers or in inner middlewares, are already responses by the time an outer middleware sees them, so outer middlewares decorate them as usual.
+
+Use `@router.put(path)`, `@router.patch(path)`, and
+`@router.delete(path)` to register separate handlers. Like `get` and
+`post`, these decorators default to status 200 and accept `status=`.
+Use `route(path, methods=[...])` for several methods on one handler.
 
 ### Response compression
 
