@@ -15,9 +15,10 @@ logger = logging.getLogger("rapis")
 class Router:
     """Group HTTP routes under a shared prefix and configuration.
 
-    Register async handlers with `@router.get(...)`, `@router.post(...)`
-    or `@router.route(...)`. Use `include_router(child)` to nest a
-    router; prefixes and inner middleware accumulate, while descendants
+    Register async handlers with `get`, `post`, `put`, `patch`,
+    `delete`, or the general `route` decorator. Use
+    `include_router(child)` to nest a router; prefixes and inner
+    middleware accumulate, while descendants
     inherit parser and serializer defaults unless they set their own.
 
     Set `parser` or `serializer` for a subtree, or decorate a single
@@ -56,3 +57,12 @@ class Router:
 
     def post(self, path: str, status: int = 200) -> Callable[..., Any]:
         return self.route(path, methods=("POST",), status=status)
+
+    def put(self, path: str, status: int = 200) -> Callable[..., Any]:
+        return self.route(path, methods=("PUT",), status=status)
+
+    def patch(self, path: str, status: int = 200) -> Callable[..., Any]:
+        return self.route(path, methods=("PATCH",), status=status)
+
+    def delete(self, path: str, status: int = 200) -> Callable[..., Any]:
+        return self.route(path, methods=("DELETE",), status=status)

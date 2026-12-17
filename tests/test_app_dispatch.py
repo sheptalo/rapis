@@ -104,6 +104,48 @@ def test_method_not_allowed_lists_allowed_methods() -> None:
     assert (proto.status, proto.headers) == (405, [("allow", "GET, POST")])
 
 
+def test_crud_shortcuts_dispatch_on_the_same_path() -> None:
+    router = Router()
+    path = "/items/{item_id}"
+    removed_ids: list[int] = []
+
+    @router.put(path, status=201)
+    @MsgSpecParser("body")
+    async def replace(item_id: int, name: str) -> dict[str, int | str]:
+        return {"replaced": item_id, "name": name}
+
+    @router.patch(path, status=202)
+    @MsgSpecParser("body")
+    async def update(item_id: int, name: str) -> dict[str, int | str]:
+        return {"updated": item_id, "name": name}
+
+    @router.delete(path)
+    async def remove(item_id: int) -> None:
+        removed_ids.append(item_id)
+
+    app = App(router)
+    headers = {"content-type": "application/json"}
+    body = b'{"name":"new"}'
+    replaced = call(app, "PUT", "/items/7", body=body, headers=headers)
+    assert (replaced.status, replaced.payload) == (
+        201,
+        b'{"replaced":7,"name":"new"}',
+    )
+    updated = call(app, "PATCH", "/items/7", body=body, headers=headers)
+    assert (updated.status, updated.payload) == (
+        202,
+        b'{"updated":7,"name":"new"}',
+    )
+    deleted = call(app, "DELETE", "/items/7")
+    assert (deleted.status, deleted.payload) == (204, b"")
+    assert removed_ids == [7]
+    denied = call(app, "GET", "/items/7")
+    assert (denied.status, denied.headers) == (
+        405,
+        [("allow", "DELETE, PATCH, PUT")],
+    )
+
+
 def test_star_method_accepts_any_method() -> None:
     router = Router()
 
