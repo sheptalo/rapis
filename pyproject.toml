@@ -9,7 +9,7 @@ description = "Rapis is a small async Python HTTP framework for Granian’s RSGI
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "msgspec>=0.21.1",
+    "msgspec>=0.23.0",
 ]
 license = "MIT"
 license-files = ["LICENSE"]
