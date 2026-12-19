@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -231,3 +232,24 @@ def test_multipart_requires_extra_only_when_built(
 
     with pytest.raises(RuntimeError, match=r"rapis\[multipart\]"):
         App(router).build()
+
+
+def test_multipart_datetime_with_nul_is_400() -> None:
+    router = Router()
+
+    @router.post("/{item_id}")
+    @MultipartParser()
+    async def handler(item_id: int, when: datetime) -> dict:
+        return {"id": item_id, "when": when.isoformat()}
+
+    app = App(router)
+    invalid = call(app, form(part("when", b"2026-10-26T10:11:12\x00Z")))
+    assert invalid.status == 400
+    assert "$.when" in json.loads(invalid.payload)["detail"]
+
+    valid = call(app, form(part("when", b"2026-10-26T10:11:12Z")))
+    assert valid.status == 200
+    assert json.loads(valid.payload) == {
+        "id": 42,
+        "when": "2026-10-26T10:11:12+00:00",
+    }

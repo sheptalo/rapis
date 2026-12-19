@@ -2,8 +2,11 @@ import asyncio
 import gzip
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Annotated, NotRequired, TypedDict
 from unittest.mock import Mock
+from urllib.parse import urlencode
 
 import msgspec
 import pytest
@@ -749,3 +752,203 @@ def test_gzip_reads_repeated_accept_encoding_fields() -> None:
         App(router), headers=RequestHeaders({"accept-encoding": "br"})
     )
     assert gzip.decompress(proto.payload) == b"data"
+
+
+@pytest.mark.parametrize("outer", [False, True])
+@pytest.mark.parametrize("path", ["/struct", "/fields"])
+def test_invalid_utf8_json_is_400(outer: bool, path: str) -> None:
+    router = Router()
+    if outer:
+        router.outer_middlewares.append(PassThrough())
+
+    @router.post("/struct")
+    @MsgSpecParser("body")
+    async def create(item: Item) -> str:
+        return item.name
+
+    @router.post("/fields")
+    @MsgSpecParser("body")
+    async def create_from_fields(name: str) -> str:
+        return name
+
+    app = App(router)
+    invalid = call(app, "POST", path, body=b'{"name":"\xff"}')
+    assert invalid.status == 400
+    assert json.loads(invalid.payload) == {"detail": "JSON Decode Error"}
+
+    valid = call(app, "POST", path, body=b'{"name":"caf\xc3\xa9"}')
+    assert valid.status == 200
+    assert json.loads(valid.payload) == "café"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2026-10-26T10:11:12\x00+05:00",
+        "253402300800",
+    ],
+)
+def test_invalid_datetime_query_is_400(value: str) -> None:
+    router = Router()
+
+    @router.get("/")
+    @MsgSpecParser()
+    async def handler(when: datetime) -> str:
+        return when.isoformat()
+
+    app = App(router)
+    invalid = call(app, query=urlencode({"when": value}))
+    assert invalid.status == 400
+    assert "$.when" in json.loads(invalid.payload)["detail"]
+
+    valid = call(app, query=urlencode({"when": "2026-10-26T10:11:12Z"}))
+    assert valid.status == 200
+    assert json.loads(valid.payload) == "2026-10-26T10:11:12+00:00"
+
+
+def test_datetime_body_with_nul_is_400() -> None:
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("body")
+    async def handler(when: datetime) -> str:
+        return when.isoformat()
+
+    app = App(router)
+    invalid = call(app, "POST", body=b'{"when":"2026-10-26T10:11:12\\u0000Z"}')
+    assert invalid.status == 400
+    assert "$.when" in json.loads(invalid.payload)["detail"]
+
+    valid = call(app, "POST", body=b'{"when":"2026-10-26T10:11:12Z"}')
+    assert valid.status == 200
+    assert json.loads(valid.payload) == "2026-10-26T10:11:12+00:00"
+
+
+def test_invalid_epoch_path_is_400() -> None:
+    router = Router()
+
+    @router.get("/{when}")
+    async def handler(when: datetime) -> str:
+        return when.isoformat()
+
+    app = App(router)
+    invalid = call(app, path="/253402300800")
+    assert invalid.status == 400
+    assert "$.when" in json.loads(invalid.payload)["detail"]
+
+    valid = call(app, path="/253402300799")
+    assert valid.status == 200
+    assert json.loads(valid.payload) == "9999-12-31T23:59:59+00:00"
+
+
+@pytest.mark.parametrize(
+    "duration", ["P106751991167301D", "P140737488355328D"]
+)
+def test_overflowing_duration_body_is_400(duration: str) -> None:
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("body")
+    async def handler(value: timedelta) -> float:
+        return value.total_seconds()
+
+    app = App(router)
+    invalid = call(app, "POST", body=json.dumps({"value": duration}).encode())
+    assert invalid.status == 400
+    assert "$.value" in json.loads(invalid.payload)["detail"]
+
+    valid = call(app, "POST", body=b'{"value":"P1D"}')
+    assert valid.status == 200
+    assert json.loads(valid.payload) == 86400
+
+
+def test_unhashable_set_item_in_body_is_400() -> None:
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("body")
+    async def handler(values: set) -> int:
+        return len(values)
+
+    app = App(router)
+    invalid = call(app, "POST", body=b'{"values":[[1,2]]}')
+    assert invalid.status == 400
+    assert "$.values[0]" in json.loads(invalid.payload)["detail"]
+
+    valid = call(app, "POST", body=b'{"values":[1,2,2]}')
+    assert valid.status == 200
+    assert json.loads(valid.payload) == 2
+
+
+class GenericPayload[T](TypedDict):
+    value: T
+
+
+class IntegerPayload(GenericPayload[int]):
+    label: str
+
+
+def test_inherited_generic_typed_dict_body_validates_type() -> None:
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("body")
+    async def handler(payload: IntegerPayload) -> IntegerPayload:
+        return payload
+
+    app = App(router)
+    invalid = call(
+        app, "POST", body=b'{"payload":{"value":"bad","label":"ok"}}'
+    )
+    assert invalid.status == 400
+    assert "$.payload.value" in json.loads(invalid.payload)["detail"]
+
+    valid = call(app, "POST", body=b'{"payload":{"value":7,"label":"ok"}}')
+    assert valid.status == 200
+    assert json.loads(valid.payload) == {"value": 7, "label": "ok"}
+
+
+class OptionalPayload(TypedDict):
+    value: Annotated[NotRequired[int], msgspec.Meta(ge=0)]
+
+
+def test_typed_dict_outer_annotated_preserves_optional_and_constraint() -> (
+    None
+):
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("body")
+    async def handler(payload: OptionalPayload) -> OptionalPayload:
+        return payload
+
+    app = App(router)
+    app.build()
+    for payload in ({}, {"value": 0}):
+        valid = call(
+            app, "POST", body=json.dumps({"payload": payload}).encode()
+        )
+        assert valid.status == 200
+        assert json.loads(valid.payload) == payload
+
+    invalid = call(app, "POST", body=b'{"payload":{"value":-1}}')
+    assert invalid.status == 400
+    assert "$.payload.value" in json.loads(invalid.payload)["detail"]
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_json_serializer_keeps_utc_offset_sign_near_24_hours(
+    sign: int,
+) -> None:
+    router = Router()
+    offset = timedelta(hours=23, minutes=59, seconds=45) * sign
+    value = datetime(2026, 1, 1, 12, tzinfo=timezone(offset))
+
+    @router.get("/")
+    async def handler() -> datetime:
+        return value
+
+    proto = call(App(router))
+    assert proto.status == 200
+    suffix = "+23:59" if sign == 1 else "-23:59"
+    assert json.loads(proto.payload) == f"2026-01-01T12:00:00{suffix}"
