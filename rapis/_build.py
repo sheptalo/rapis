@@ -351,7 +351,12 @@ def _group_index(parts: list[list[str]], first: int) -> int:
     cost = sum(n * n for n in counts.values()) + shared * len(parts)
     if cost == len(parts):
         return first
-    best = first
+    best = _literal_index(parts, cost)
+    return first if best is None else best
+
+
+def _literal_index(parts: list[list[str]], cost: int) -> int | None:
+    best = None
     for index, column in enumerate(zip_longest(*parts)):
         # A deeper split is safe only when every present segment is literal.
         # None denotes a shorter path, distinct from a trailing slash ("").
@@ -363,9 +368,68 @@ def _group_index(parts: list[list[str]], first: int) -> int:
     return best
 
 
+@dataclass(slots=True)
+class _TerminalParam:
+    prefix: str
+    name: str
+    table: dict[str, Any]
+
+
+type _Routes = list[tuple[str, dict[str, Any]]]
+type _Group = Matcher | _TerminalParam
+type _Groups = dict[str | None, _Group]
+type _Subgroups = dict[str | None, tuple[int, _Groups]]
+
+
+def _group_matcher(routes: _Routes) -> _Group:
+    # A single /literal/{param} template needs only an exact prefix check
+    # and a non-empty final segment. Overlapping routes keep their order.
+    if len(routes) == 1:
+        path, table = routes[0]
+        prefix, sep, last = path.rpartition("/")
+        if sep and "{" not in prefix and (param := PARAM.fullmatch(last)):
+            return _TerminalParam(prefix, param[1], table)
+    return _alternation(routes)
+
+
+def _partition(
+    paths: list[list[str]],
+    routes: Iterable[tuple[str, dict[str, Any]]],
+    index: int,
+) -> tuple[dict[str | None, _Routes], _Routes]:
+    buckets: dict[str | None, _Routes] = {}
+    shared = []
+    for parts, route in zip(paths, routes, strict=True):
+        key = parts[index] if index < len(parts) else None
+        if key is not None and "{" in key:
+            shared.append(route)
+        else:
+            buckets.setdefault(key, []).append(route)
+    return buckets, shared
+
+
+def _subgroup(routes: _Routes) -> tuple[int, _Groups] | None:
+    if len(routes) < _GROUPS_FROM:
+        return None
+
+    # A segment may be literal within this group even if other groups use
+    # parameters there. Split once more without copying shared routes.
+    paths = [path.split("/") for path, _ in routes]
+    index = _literal_index(paths, len(routes) ** 2)
+    if index is None:
+        return None
+    buckets, _ = _partition(paths, routes, index)
+    return index, {
+        key: _group_matcher(items) for key, items in buckets.items()
+    }
+
+
 def _group_routes(
     dynamic: dict[str, dict[str, Any]],
-) -> tuple[int, int | None, dict[str | None, Matcher], Matcher]:
+) -> tuple[int, int | None, _Groups | None, _Subgroups, _Group]:
+    if len(dynamic) < _GROUPS_FROM:
+        return 0, None, None, {}, _group_matcher(list(dynamic.items()))
+
     paths = [path.split("/") for path in dynamic]
     first = start = 0
     for column in zip(*paths, strict=False):
@@ -374,57 +438,70 @@ def _group_routes(
         first += 1
         start += len(column[0]) + 1
     index = _group_index(paths, first)
-    buckets: dict[str | None, list[tuple[str, dict[str, Any]]]] = {}
-    shared = []
-    for parts, route in zip(paths, dynamic.items(), strict=True):
-        key = parts[index] if index < len(parts) else None
-        if key is not None and "{" in key:
-            shared.append(route)
-        else:
-            buckets.setdefault(key, []).append(route)
-
+    buckets, shared = _partition(paths, dynamic.items(), index)
     if shared:
         # Merge overlapping templates in registration order.
         order = {path: i for i, path in enumerate(dynamic)}
         for routes in buckets.values():
             routes.extend(shared)
             routes.sort(key=lambda route: order[route[0]])
-    groups = {key: _alternation(routes) for key, routes in buckets.items()}
-    offset = start if index == first else None
-    return index, offset, groups, _alternation(shared)
+
+    groups: _Groups = {}
+    subgroups: _Subgroups = {}
+    for key, routes in buckets.items():
+        nested = _subgroup(routes)
+        if nested is None:
+            groups[key] = _group_matcher(routes)
+        else:
+            subgroups[key] = nested
+    # With two levels, split the URL once up to the furthest selected segment.
+    offset = start if index == first and not subgroups else None
+    return index, offset, groups, subgroups, _alternation(shared)
 
 
 def _dispatcher(
     static: dict[str, dict[str, Any]], dynamic: dict[str, dict[str, Any]]
 ) -> Callable[[Request], Handler]:
-    if len(dynamic) >= _GROUPS_FROM:
-        index, start, groups, ungrouped = _group_routes(dynamic)
-    else:
-        index, start = 0, None
-        groups = {}
-        ungrouped = _alternation(dynamic.items())
+    index, start, groups, subgroups, ungrouped = _group_routes(dynamic)
+    limit = 1 + max([index, *(i for i, _ in subgroups.values())])
+    split = index, limit, subgroups
 
     def resolve(req: Request) -> Handler:
         scope = req.scope
         path = scope.path
         table = static.get(path)
         if table is None:
-            if not groups:
-                match, by_last = ungrouped
+            selected: _Group | None
+            if groups is None:
+                selected = ungrouped
             elif start is not None:
                 # A literal before the first parameter always ends in "/".
-                match, by_last = groups.get(
+                selected = groups.get(
                     path[start : path.find("/", start)], ungrouped
                 )
             else:
-                parts = path.split("/", index + 1)
+                index, limit, subgroups = split
+                parts = path.split("/", limit)
                 key = parts[index] if index < len(parts) else None
-                match, by_last = groups.get(key, ungrouped)
-            found = match(path)
-            if found is None:
-                return not_found
-            table, params = by_last[found.lastindex]
-            req.path_params = {name: found[i] for name, i in params}
+                selected = groups.get(key)
+                if selected is None and (nested := subgroups.get(key)):
+                    pos, choices = nested
+                    part = parts[pos] if pos < len(parts) else None
+                    selected = choices.get(part)
+                selected = selected or ungrouped
+            if isinstance(selected, tuple):
+                match, by_last = selected
+                found = match(path)
+                if found is None:
+                    return not_found
+                table, params = by_last[found.lastindex]
+                req.path_params = {name: found[i] for name, i in params}
+            else:
+                prefix, sep, value = path.rpartition("/")
+                if prefix != selected.prefix or not sep or not value:
+                    return not_found
+                table = selected.table
+                req.path_params = {selected.name: value}
         handler: Handler | None = table.get(scope.method) or table.get("*")
         if handler is None:
             allow = ", ".join(sorted(table))
