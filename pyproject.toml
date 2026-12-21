@@ -100,7 +100,7 @@ ignore = [
 "tests/*" = ["S101", "S311", "INP001"]
 
 [tool.setuptools]
-packages = ["rapis"]
+packages = ["rapis", "rapis._build"]
 
 [tool.cibuildwheel]
 archs = ["auto64"]

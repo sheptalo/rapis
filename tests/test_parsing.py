@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl
 import pytest
 
 from rapis import App, BuildError, CORSMiddleware, MsgSpecParser, Router
-from rapis._build import _group_index, _group_routes
+from rapis._build.grouping import _group_index, group_routes
 from rapis._query import parse_query as python_parse_query
 from rapis.types import parse_query
 
@@ -169,11 +169,11 @@ def test_only_large_groups_with_a_literal_split_are_regrouped(
             f"/files/{{folder}}/file{i}-{{id}}",
         )
     ]
-    _, _, groups, subgroups, _ = _group_routes({path: {} for path in paths})
-    assert set(subgroups) == ({"teams"} if size == 32 else set())
-    assert groups is not None and "files" in groups
+    routes = group_routes({path: {} for path in paths})
+    assert set(routes.subgroups) == ({"teams"} if size == 32 else set())
+    assert routes.groups is not None and "files" in routes.groups
     if size == 32:
-        index, sections = subgroups["teams"]
+        index, sections = routes.subgroups["teams"]
         assert index == 3
         section = sections["section31"]
         assert isinstance(section, tuple)
