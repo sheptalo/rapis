@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl
 import pytest
 
 from rapis import App, BuildError, CORSMiddleware, MsgSpecParser, Router
-from rapis._build import _group_index
+from rapis._build import _group_index, _group_routes
 from rapis._query import parse_query as python_parse_query
 from rapis.types import parse_query
 
@@ -154,6 +154,129 @@ def test_grouped_routes_keep_registration_order() -> None:
     assert call(app, "GET", "/api/zz/home") == (200, b'["home","zz"]')
     assert call(app, "GET", "/api/zz/42")[0] == 404
     assert call(app, "GET", "/other/r7/42")[0] == 404
+
+
+@pytest.mark.parametrize("size", [31, 32])
+def test_only_large_groups_with_a_literal_split_are_regrouped(
+    size: int,
+) -> None:
+    paths = [
+        path
+        for i in range(size)
+        for path in (
+            f"/r{i}/{{id}}",
+            f"/teams/{{team}}/section{i}/{{id}}",
+            f"/files/{{folder}}/file{i}-{{id}}",
+        )
+    ]
+    _, _, groups, subgroups, _ = _group_routes({path: {} for path in paths})
+    assert set(subgroups) == ({"teams"} if size == 32 else set())
+    assert groups is not None and "files" in groups
+    if size == 32:
+        index, sections = subgroups["teams"]
+        assert index == 3
+        section = sections["section31"]
+        assert isinstance(section, tuple)
+        _, candidates = section
+        assert len(candidates) == 1
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_terminal_parameter_checks_the_full_path(mixed: bool) -> None:
+    router = Router(prefix="/api")
+
+    @router.get("/items/{item}")
+    async def item(item: str) -> str:
+        return item
+
+    if mixed:
+
+        async def nested(org: str, item: str) -> list[str]:
+            return [org, item]
+
+        for i in range(32):
+            router.get(f"/r{i}/{{item}}")(item)
+            router.get(f"/orgs/{{org}}/r{i}/{{item}}")(nested)
+
+    app = App(router)
+    assert call(app, "GET", "/api/items/x.json") == (200, b'"x.json"')
+    assert call(app, "POST", "/api/items/1")[0] == 405
+    for path in (
+        "/bad/items/1",
+        "/api/items",
+        "/api/items/",
+        "/api/items/a/b",
+    ):
+        assert call(app, "GET", path)[0] == 404
+    if mixed:
+        assert call(app, "GET", "/api/orgs/a/r31/b") == (200, b'["a","b"]')
+
+
+def test_terminal_parameter_at_root_requires_a_slash() -> None:
+    router = Router()
+
+    @router.get("/{name}")
+    async def root(name: str) -> str:
+        return name
+
+    app = App(router)
+    assert call(app, "GET", "/file") == (200, b'"file"')
+    assert call(app, "GET", "file")[0] == 404
+    assert call(app, "GET", "/")[0] == 404
+
+
+def test_regrouped_routes_preserve_shared_template_order() -> None:
+    router = Router()
+
+    @router.get("/teams/{team}/early/{item}")
+    async def specific(team: str, item: int) -> list[str | int]:
+        return [team, item]
+
+    @router.post("/{area}/{team}/early/{item}")
+    @router.post("/{area}/{team}/late/{item}")
+    async def shared(area: str, team: str, item: int) -> list[str | int]:
+        return [area, team, item]
+
+    router.get("/teams/{team}/late/{item}")(specific)
+    for i in range(32):
+        router.get(f"/teams/{{team}}/section{i}/{{item}}")(specific)
+        router.get(f"/r{i}/details/{{team}}/{{item}}")(specific)
+
+    app = App(router)
+    assert call(app, "GET", "/teams/a/early/1") == (200, b'["a",1]')
+    assert call(app, "POST", "/teams/a/early/1")[0] == 405
+    assert call(app, "GET", "/teams/a/late/2")[0] == 405
+    assert call(app, "POST", "/teams/a/late/2") == (200, b'["teams","a",2]')
+    assert call(app, "POST", "/other/a/late/3") == (200, b'["other","a",3]')
+    assert call(app, "GET", "/teams/a/section31/4") == (200, b'["a",4]')
+    assert call(app, "GET", "/teams/a/section31/bad")[0] == 400
+    assert call(app, "GET", "/teams/a/missing/4")[0] == 404
+
+
+def test_all_groups_can_split_at_different_positions() -> None:
+    router = Router()
+
+    @router.get("/teams/{team}")
+    async def root(team: str) -> str:
+        return team
+
+    @router.get("/teams/{team}/")
+    async def slash(team: str) -> str:
+        return f"{team}/"
+
+    async def item(team: str, name: str) -> list[str]:
+        return [team, name]
+
+    for i in range(32):
+        router.get(f"/teams/{{team}}/section{i}/{{name}}")(item)
+        router.get(f"/users/{{team}}/{{name}}/section{i}")(item)
+
+    app = App(router)
+    assert call(app, "GET", "/teams/a") == (200, b'"a"')
+    assert call(app, "GET", "/teams/a/") == (200, b'"a/"')
+    assert call(app, "GET", "/teams/a/section7/b") == (200, b'["a","b"]')
+    assert call(app, "GET", "/users/a/b/section3") == (200, b'["a","b"]')
+    assert call(app, "GET", "/users/a/b")[0] == 404
 
 
 @pytest.mark.parametrize("size", [4, 31, 32, 65])
