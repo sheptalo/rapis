@@ -77,5 +77,7 @@ The C extension is not included in that percentage.
   and scoped middleware.
 - [Dishka integration](https://github.com/sheptalo/rapis/tree/main/examples/dishka_integration) shows how to inject an
   application-scoped dependency into a route handler.
-- [Benchmarks](https://github.com/sheptalo/rapis/tree/main/benchmarks) compare in-process overhead, HTTP latency,
-  and throughput with FastAPI, Litestar, and BlackSheep.
+- [In-process benchmarks](https://github.com/sheptalo/rapis/tree/main/benchmarks) compare request overhead with
+  FastAPI, Litestar, and BlackSheep.
+- [HttpArena HTTP/1.1 Python rankings](https://http-arena.com/#type=experimental,emerging,flagship&tuned=1&lang=Python)
+  compare end-to-end HTTP performance across Python frameworks, including tuned entries.

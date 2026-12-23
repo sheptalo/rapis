@@ -76,22 +76,15 @@ The coverage report measures Python lines and branches. It excludes C code.
 
 For performance changes, compare the same scenarios before and after the
 change on the same machine. The [benchmark guide](benchmarks/README.md)
-describes the default runs and the metrics. These shorter runs check that
-the scripts work. The HTTP script requires [oha](https://github.com/hatoo/oha)
-on `PATH`.
+describes the default in-process benchmark and its metrics. A shorter run
+checks that the script works:
 
 ```bash
 ROUNDS=1 N=1000 uv run benchmarks/frameworks.py
-ROUNDS=1 N=1000 CONNECTIONS=10 uv run benchmarks/http_cycle.py
 ```
 
-The HTTP script measures median latency with one connection and throughput
-with 50 connections by default. To investigate a throughput gap, compare
-the mean response time and requests per second from the same load run.
-
-Report in-process time, HTTP latency and throughput separately. Include
-the hardware, versions, batch size, rounds and connection count with your
-results.
+Report in-process time separately from end-to-end HTTP results. Include the
+hardware, versions, batch size and rounds.
 
 ## Open a pull request
 
