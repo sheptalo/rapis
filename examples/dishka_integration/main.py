@@ -1,3 +1,6 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from dishka import FromDishka, Provider, Scope, make_container, provide
 
 from rapis import App, Router
@@ -27,4 +30,12 @@ async def index(something: FromDishka[Something]) -> dict:
     return {"something": id(something)}
 
 
-app = App(router)
+@asynccontextmanager
+async def lifespan(_app: App) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        container.close()
+
+
+app = App(router, lifespan=lifespan)

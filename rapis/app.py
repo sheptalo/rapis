@@ -1,7 +1,9 @@
+import asyncio
 import functools
 import logging
 from asyncio import AbstractEventLoop
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from typing import Any
 
 import msgspec
@@ -23,6 +25,7 @@ logger = logging.getLogger("rapis")
 
 type ErrorMapper = Callable[[Exception, Request], Response | None]
 type Entry = Callable[[Scope, HttpProtocol], Awaitable[None]]
+type Lifespan = Callable[[App], AbstractAsyncContextManager[None]]
 
 
 class App:
@@ -34,12 +37,22 @@ class App:
     configuration. Optional `exception_handlers` map exception types
     to synchronous callables that accept the exception and the request
     and return a `Response`.
+
+    Pass an async context manager factory as `lifespan` to initialise
+    resources before accepting requests and release them at graceful
+    shutdown. Granian invokes it once per process worker. The factory
+    accepts this app; code before `yield` runs at startup and code after
+    `yield` runs at shutdown. It is not invoked by `build()` or direct
+    request calls. Embedded and shared-app thread workers are not
+    supported with lifespan.
     """
 
     def __init__(
         self,
         router: Router,
         exception_handlers: dict[type, ExceptionHandler[Any]] | None = None,
+        *,
+        lifespan: Lifespan | None = None,
     ) -> None:
         self.router = router
         self.exception_handlers: dict[type, ExceptionHandler[Any]] = {
@@ -49,9 +62,55 @@ class App:
             **(exception_handlers or {}),
         }
         self._entry: Entry = self._build_and_handle
+        self._lifespan = lifespan
+        self._lifespan_run: (
+            tuple[asyncio.Task[None], asyncio.Future[None]] | None
+        ) = None
 
     def __rsgi_init__(self, loop: AbstractEventLoop) -> None:
+        lifespan = self._lifespan
+        if lifespan is None:
+            self.build()
+            return
+        if loop.is_running():
+            raise RuntimeError("Rapis lifespan requires a non-running loop")
+        if self._lifespan_run is not None:
+            raise RuntimeError("Rapis lifespan is already active on this app")
         self.build()
+        ready: asyncio.Future[None] = loop.create_future()
+        stop: asyncio.Future[None] = loop.create_future()
+        task = loop.create_task(_run_lifespan(lifespan, self, ready, stop))
+        self._lifespan_run = task, stop
+        try:
+            loop.run_until_complete(
+                asyncio.wait(
+                    (ready, task), return_when=asyncio.FIRST_COMPLETED
+                )
+            )
+            if task.done():
+                task.result()
+        except BaseException:
+            self._lifespan_run = None
+            if not task.done():
+                task.cancel()
+                loop.run_until_complete(
+                    asyncio.gather(task, return_exceptions=True)
+                )
+            raise
+
+    def __rsgi_del__(self, loop: AbstractEventLoop) -> None:
+        run = self._lifespan_run
+        if run is None:
+            return
+        task, stop = run
+        if loop is not task.get_loop() or loop.is_running():
+            raise RuntimeError("Rapis lifespan must stop on its worker loop")
+        if not stop.done():
+            stop.set_result(None)
+        try:
+            loop.run_until_complete(task)
+        finally:
+            self._lifespan_run = None
 
     def __rsgi__(self, scope: Scope, proto: HttpProtocol) -> Awaitable[None]:
         return self._entry(scope, proto)
@@ -70,6 +129,18 @@ class App:
     async def _build_and_handle(self, scope: Any, proto: Any) -> None:
         self.build()
         await self._entry(scope, proto)
+
+
+async def _run_lifespan(
+    lifespan: Lifespan,
+    app: App,
+    ready: asyncio.Future[None],
+    stop: asyncio.Future[None],
+) -> None:
+    # Keep entry and exit in the same task and context.
+    async with lifespan(app):
+        ready.set_result(None)
+        await stop
 
 
 def _error_mapper(

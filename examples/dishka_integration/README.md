@@ -38,6 +38,11 @@ number. The exact value varies between runs.
 3. `@inject` adds a keyword-only `_request: Request` parameter to the
    wrapper. Rapis supplies the request, and the wrapper uses its container
    to resolve parameters annotated with `FromDishka`.
+4. `App(router, lifespan=lifespan)` closes the root container during
+   graceful shutdown. A lifespan is an async context manager factory
+   accepting the app: code before `yield` runs before requests, and
+   cleanup runs after `yield`. Each Granian process worker has its own
+   lifecycle.
 
 Keep `@inject` directly above the function so `@router.get` registers
 the wrapped handler.
