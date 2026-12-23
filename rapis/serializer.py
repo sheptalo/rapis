@@ -5,6 +5,10 @@ from rapis.responses import json_response
 from rapis.types import Response, Serializer, SerializerCallable
 
 
+def empty_status(status: int) -> int:
+    return 204 if status == 200 else status
+
+
 class JsonSerializer(Serializer):
     """Render handler results as JSON using the route's status.
 
@@ -20,7 +24,7 @@ class JsonSerializer(Serializer):
 
     def build(self, tp: Any, status: int) -> SerializerCallable:
         if tp is None or tp is type(None):
-            code = 204 if status == 200 else status
+            code = empty_status(status)
             return lambda _value: Response(code)
         if isinstance(tp, type) and issubclass(tp, Response):
             return lambda value: value

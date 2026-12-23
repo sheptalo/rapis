@@ -3,6 +3,7 @@ import gzip
 import json
 import logging
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import msgspec
@@ -11,7 +12,17 @@ import pytest
 from rapis import App, CORSMiddleware, GZipMiddleware, MsgSpecParser, Router
 from rapis.exceptions import HTTPError
 from rapis.responses import json_response
-from rapis.types import Handler, HttpProtocol, Request, Response
+from rapis.types import (
+    Handler,
+    HttpProtocol,
+    Param,
+    Parser,
+    ParserCallable,
+    Request,
+    Response,
+    Serializer,
+    SerializerCallable,
+)
 
 
 class Proto:
@@ -58,6 +69,47 @@ def test_none_return_is_204() -> None:
 
     proto = call(App(router))
     assert (proto.status, proto.headers, proto.payload) == (204, [], b"")
+
+
+def test_empty_response_is_fresh_and_preserves_status() -> None:
+    router = Router()
+    seen = []
+
+    @router.get("/", status=202)
+    async def accept(*, request: Request) -> None:
+        seen.append(request.scope.method)
+
+    app = App(router)
+    first = call(app)
+    first.headers.append(("x-request", "first"))
+    second = call(app)
+    assert seen == ["GET", "GET"]
+    assert (second.status, second.headers, second.payload) == (202, [], b"")
+
+
+def test_custom_serializer_handles_response_and_none() -> None:
+    class Custom(Serializer):
+        def build(self, tp: Any, status: int) -> SerializerCallable:
+            def render(value: Any) -> Response:
+                assert type(value) is tp
+                return Response(status, body=b"custom")
+
+            return render
+
+    router = Router()
+    router.serializer = Custom()
+
+    @router.get("/none", status=202)
+    async def empty() -> None: ...
+
+    @router.get("/{code}", status=201)
+    async def response(code: int) -> Response:
+        return Response(code)
+
+    app = App(router)
+    for path, status in [("/none", 202), ("/204", 201)]:
+        proto = call(app, path=path)
+        assert (proto.status, proto.payload) == (status, b"custom")
 
 
 def test_dict_return_is_json_200() -> None:
@@ -169,6 +221,51 @@ def test_query_parser_binds_keyword_only_arguments_per_request() -> None:
     assert call(app, query="a=8").payload == b"9"
 
 
+def test_keyword_only_request_path_and_query_return_response() -> None:
+    router = Router()
+
+    @router.get("/{item}")
+    @MsgSpecParser()
+    async def get(*, request: Request, item: int, q: str = "all") -> Response:
+        assert request.path_params == {"item": str(item)}
+        assert "item" not in request.query
+        return Response(201, body=f"{item}/{q}".encode())
+
+    app = App(router)
+    for query, want in [
+        ("q=one&q=two+words&extra=42", b"7/two words"),
+        ("q=", b"7/"),
+        ("", b"7/all"),
+    ]:
+        proto = call(app, path="/7", query=query)
+        assert (proto.status, proto.payload) == (201, want)
+
+
+def test_combining_parsers_does_not_mutate_shared_results() -> None:
+    shared = {"a": 5}
+
+    class Fixed(Parser):
+        fields = ("a",)
+        needs_body = False
+
+        def build(self, params: list[Param]) -> ParserCallable:
+            assert [p.name for p in params] == ["a"]
+            return lambda _req: shared
+
+    router = Router()
+
+    @router.get("/")
+    @MsgSpecParser()
+    @Fixed()
+    async def add(a: int, b: int = 2) -> int:
+        return a + b
+
+    app = App(router)
+    assert call(app, query="b=4").payload == b"9"
+    assert call(app).payload == b"7"
+    assert shared == {"a": 5}
+
+
 def test_query_and_body_parsers_combine_arguments() -> None:
     router = Router()
 
@@ -180,6 +277,35 @@ def test_query_and_body_parsers_combine_arguments() -> None:
 
     proto = call(App(router), "POST", query="price=5", body=b'{"quantity":3}')
     assert (proto.status, proto.payload) == (200, b"15")
+
+
+def test_body_parser_runs_for_response_handlers() -> None:
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("body")
+    async def create(*, value: str) -> Response:
+        return Response(201, body=value.encode())
+
+    app = App(router)
+    proto = call(app, "POST", body=b'{"value":"ok"}')
+    assert (proto.status, proto.payload) == (201, b"ok")
+    assert call(app, "POST", body=b"{}").status == 400
+
+
+def test_body_parser_validates_before_empty_response() -> None:
+    router = Router()
+    seen = []
+
+    @router.post("/", status=202)
+    @MsgSpecParser("body")
+    async def accept(*, count: int) -> None:
+        seen.append(count)
+
+    app = App(router)
+    assert call(app, "POST", body=b'{"count":3}').status == 202
+    assert call(app, "POST", body=b"{}").status == 400
+    assert seen == [3]
 
 
 def test_query_validation_error_is_400() -> None:
@@ -463,6 +589,26 @@ def test_nested_routes_inherit_parser_and_middleware() -> None:
         "label": "parent",
         "limit": 2,
     }
+
+
+def test_state_binding_only_exposes_declared_arguments() -> None:
+    class ProvideState:
+        provides = ("a", "b", "extra")
+
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            request.state.update(a=1, b=2, extra=3)
+            return await handler(request)
+
+    router = Router()
+    router.middlewares.append(ProvideState())
+
+    @router.get("/")
+    async def total(*, a: int, b: int, bonus: int = 4) -> int:
+        return a + b + bonus
+
+    assert call(App(router)).payload == b"7"
 
 
 @pytest.mark.parametrize(

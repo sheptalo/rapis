@@ -1,8 +1,9 @@
 from collections.abc import Sequence
+from typing import Any
 
 import msgspec
 
-from rapis.types import Param, Parser, ParserCallable
+from rapis.types import Param, Parser, ParserCallable, Request
 
 
 class MsgSpecParser(Parser):
@@ -48,7 +49,52 @@ class MsgSpecParser(Parser):
             kw_only=True,
         )
         if self.source == "query":
-            convert = msgspec.convert
-            return lambda req: asdict(convert(req.query, model, strict=False))
+            return _bind_query(params, model)
         decode = msgspec.json.Decoder(model).decode
         return lambda req: asdict(decode(req.body or b"{}"))
+
+
+def _bind_query(
+    params: list[Param], model: type[msgspec.Struct]
+) -> ParserCallable:
+    convert, asdict = msgspec.convert, msgspec.structs.asdict
+    if len(params) == 1:
+        (param,) = params
+        name = param.name
+        if param.type is int:
+            return bind_int(name, model, query=True)
+        if param.type is str:
+
+            def text(req: Request) -> dict[str, Any]:
+                query = req.query
+                raw = query.get(name)
+                if type(raw) is str:
+                    return {name: raw}
+                return asdict(convert(query, model, strict=False))
+
+            return text
+
+    return lambda req: asdict(convert(req.query, model, strict=False))
+
+
+def bind_int(
+    name: str, model: type[msgspec.Struct], *, query: bool
+) -> ParserCallable:
+    convert, asdict = msgspec.convert, msgspec.structs.asdict
+
+    def bind(req: Request) -> dict[str, Any]:
+        values = req.query if query else req.path_params
+        raw = values.get(name)
+        # Only shortcut ordinary unsigned decimals that fit in 64 bits.
+        # Let msgspec handle signs, leading zeros, defaults and range errors.
+        if (
+            type(raw) is str
+            and len(raw) <= 19
+            and raw.isascii()
+            and raw.isdecimal()
+            and (raw[0] != "0" or raw == "0")
+        ):
+            return {name: int(raw)}
+        return asdict(convert(values, model, strict=False))
+
+    return bind

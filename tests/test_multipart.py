@@ -200,6 +200,22 @@ def test_multipart_body_limit_stops_reading_early() -> None:
     assert oversized.chunks_read == 2
 
 
+def test_empty_response_still_enforces_body_limit() -> None:
+    router = Router()
+    data = form(part("title", b"012"))
+
+    @router.post("/{item_id}")
+    @MultipartParser(max_body_size=len(data))
+    async def handler(item_id: int, title: str) -> None:
+        assert (item_id, title) == (42, "012")
+
+    app = App(router)
+    assert call(app, [data]).status == 204
+    oversized = call(app, [data, b"1", b"unread"])
+    assert oversized.status == 413
+    assert oversized.chunks_read == 2
+
+
 def test_multipart_part_limit_counts_unknown_fields() -> None:
     router = Router()
 

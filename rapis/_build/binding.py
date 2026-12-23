@@ -6,6 +6,7 @@ from typing import Any
 import msgspec
 
 from rapis.exceptions import BuildError
+from rapis.parser import bind_int
 from rapis.types import (
     PARAM,
     Middleware,
@@ -13,7 +14,6 @@ from rapis.types import (
     Parser,
     ParserCallable,
     Request,
-    Step,
 )
 
 
@@ -39,14 +39,14 @@ def build_binding(
         name, params, path_names, provided, parsers, rest
     )
 
-    steps = [_put_request(n) for n in request_names]
+    sources = [_bind_request(n) for n in request_names]
     if path_params:
-        steps.append(_put_path(path_params))
+        sources.append(_bind_path(path_params))
     if state_names:
-        steps.append(_put_state(state_names))
+        sources.append(_bind_state(state_names))
     used = [pr for pr in parsers if per_parser[id(pr)]]
     parsed = [pr.build(per_parser[id(pr)]) for pr in used]
-    return _compose(steps, parsed), used
+    return _compose(sources, parsed), used
 
 
 def _distribute(
@@ -83,95 +83,76 @@ def _distribute(
     return request_names, path_params, state_names, per_parser
 
 
-def _put_request(name: str) -> Step:
-    def step(req: Request, kw: dict[str, Any]) -> None:
-        kw[name] = req
-
-    return step
+def _bind_request(name: str) -> ParserCallable:
+    return lambda req: {name: req}
 
 
-def _put_path(params: Sequence[Param]) -> Step:
+def _bind_path(params: Sequence[Param]) -> ParserCallable:
     names = [p.name for p in params]
     if all(p.type is str for p in params):
+        if len(names) == 1:
+            name = names[0]
+            return lambda req: {name: req.path_params[name]}
+        return lambda req: {n: req.path_params[n] for n in names}
 
-        def step_str(req: Request, kw: dict[str, Any]) -> None:
-            for n in names:
-                kw[n] = req.path_params[n]
-
-        return step_str
     model = msgspec.defstruct(
         "PathParams", [(p.name, p.type) for p in params], kw_only=True
     )
+    if len(params) == 1 and params[0].type is int:
+        return bind_int(names[0], model, query=False)
     convert, asdict = msgspec.convert, msgspec.structs.asdict
-
-    def slow(req: Request, kw: dict[str, Any]) -> None:
-        kw.update(asdict(convert(req.path_params, model, strict=False)))
-
-    if not all(p.type in (int, str) for p in params):
-        return slow
-    # int берём напрямую только из простой десятичной строки; всё остальное
-    # (знак, пробелы, ведущие нули, не-ASCII) отдаём msgspec, чтобы ошибки
-    # и результаты совпадали с прежними
-    typed = [(p.name, p.type is int) for p in params]
-
-    def step(req: Request, kw: dict[str, Any]) -> None:
-        pp = req.path_params
-        for n, is_int in typed:
-            raw = pp[n]
-            if is_int:
-                if not (
-                    raw.isascii()
-                    and raw.isdecimal()
-                    and (raw[0] != "0" or raw == "0")
-                ):
-                    slow(req, kw)
-                    return
-                kw[n] = int(raw)
-            else:
-                kw[n] = raw
-
-    return step
+    return lambda req: asdict(convert(req.path_params, model, strict=False))
 
 
-def _put_state(names: list[str]) -> Step:
-    def step(req: Request, kw: dict[str, Any]) -> None:
-        state = req.state
-        for n in names:
-            kw[n] = state[n]
-
-    return step
-
-
-def _put_parsed(parse: ParserCallable) -> Step:
-    def step(req: Request, kw: dict[str, Any]) -> None:
-        kw.update(parse(req))
-
-    return step
+def _bind_state(names: list[str]) -> ParserCallable:
+    if len(names) == 1:
+        name = names[0]
+        return lambda req: {name: req.state[name]}
+    return lambda req: {n: req.state[n] for n in names}
 
 
 def _compose(
-    sources: Sequence[Step], parsers: Sequence[ParserCallable]
+    sources: list[ParserCallable], parsers: list[ParserCallable]
 ) -> ParserCallable | None:
-    if not sources and len(parsers) == 1:
-        return parsers[0]
+    if not sources and len(parsers) <= 1:
+        return parsers[0] if parsers else None
 
-    steps = (*sources, *map(_put_parsed, parsers))
-    if not steps:
-        return None
-    if len(steps) == 1:
-        (only,) = steps
+    # Built-in sources return fresh dicts. Custom parsers may reuse theirs.
+    first, *rest = sources or [_empty]
+    rest.extend(parsers)
 
-        def bind_one(req: Request) -> dict[str, Any]:
-            kw: dict[str, Any] = {}
-            only(req, kw)
+    if not rest:
+        return first
+
+    # Avoid a loop for the common path/query and request/path/query cases.
+    if len(rest) == 1:
+        second = rest[0]
+
+        def pair(req: Request) -> dict[str, Any]:
+            kw = first(req)
+            kw |= second(req)
             return kw
 
-        return bind_one
+        return pair
+    if len(rest) == 2:
+        second, third = rest
+
+        def triple(req: Request) -> dict[str, Any]:
+            kw = first(req)
+            kw |= second(req)
+            kw |= third(req)
+            return kw
+
+        return triple
 
     def bind(req: Request) -> dict[str, Any]:
-        kw: dict[str, Any] = {}
-        for step in steps:
-            step(req, kw)
+        kw = first(req)
+        for source in rest:
+            kw |= source(req)
         return kw
 
     return bind
+
+
+def _empty(_req: Request) -> dict[str, Any]:
+    return {}
