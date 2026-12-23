@@ -27,6 +27,7 @@ jobs:
       - run: uv sync --locked
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync ty check rapis
 
   test:
     name: Tests (Python ${{ matrix.python-version }})

@@ -47,6 +47,7 @@ These are the [CI checks](.github/workflows/ci.yml) for Python 3.12.
 ```bash
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
+uv run --no-sync ty check rapis
 uv run --no-sync pytest -q --cov --cov-report=term-missing
 ```
 
