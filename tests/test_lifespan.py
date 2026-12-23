@@ -141,3 +141,23 @@ def test_failed_build_does_not_enter_lifespan() -> None:
         assert not asyncio.all_tasks(loop)
     finally:
         loop.close()
+
+
+def test_lifespan_startup_cancellation_propagates() -> None:
+    @asynccontextmanager
+    async def lifespan(_app: App) -> AsyncIterator[None]:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        await asyncio.sleep(0)
+        yield
+
+    app = App(Router(), lifespan=lifespan)
+    loop = asyncio.new_event_loop()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            app.__rsgi_init__(loop)
+        app.__rsgi_del__(loop)
+        assert not asyncio.all_tasks(loop)
+    finally:
+        loop.close()

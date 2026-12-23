@@ -65,9 +65,9 @@ class App:
         }
         self._entry: Entry = self._build_and_handle
         self._lifespan = lifespan
-        self._lifespan_run: (
-            tuple[asyncio.Task[None], asyncio.Future[None]] | None
-        ) = None
+        self._lifespan_run: tuple[asyncio.Task[None], asyncio.Event] | None = (
+            None
+        )
 
     def __rsgi_init__(self, loop: AbstractEventLoop) -> None:
         lifespan = self._lifespan
@@ -79,16 +79,20 @@ class App:
         if self._lifespan_run is not None:
             raise RuntimeError("Rapis lifespan is already active on this app")
         self.build()
-        ready: asyncio.Future[None] = loop.create_future()
-        stop: asyncio.Future[None] = loop.create_future()
-        task = loop.create_task(_run_lifespan(lifespan, self, ready, stop))
-        self._lifespan_run = task, stop
+        started = asyncio.Event()
+        stopping = asyncio.Event()
+
+        async def run() -> None:
+            async with lifespan(self):
+                started.set()
+                await stopping.wait()
+
+        task = loop.create_task(run())
+        # Wake startup even if the context fails before yielding.
+        task.add_done_callback(lambda _: started.set())
+        self._lifespan_run = task, stopping
         try:
-            loop.run_until_complete(
-                asyncio.wait(
-                    (ready, task), return_when=asyncio.FIRST_COMPLETED
-                )
-            )
+            loop.run_until_complete(started.wait())
             if task.done():
                 task.result()
         except BaseException:
@@ -104,11 +108,10 @@ class App:
         run = self._lifespan_run
         if run is None:
             return
-        task, stop = run
+        task, stopping = run
         if loop is not task.get_loop() or loop.is_running():
             raise RuntimeError("Rapis lifespan must stop on its worker loop")
-        if not stop.done():
-            stop.set_result(None)
+        stopping.set()
         try:
             loop.run_until_complete(task)
         finally:
@@ -131,18 +134,6 @@ class App:
     async def _build_and_handle(self, scope: Any, proto: Any) -> None:
         self.build()
         await self._entry(scope, proto)
-
-
-async def _run_lifespan(
-    lifespan: Lifespan,
-    app: App,
-    ready: asyncio.Future[None],
-    stop: asyncio.Future[None],
-) -> None:
-    # Keep entry and exit in the same task and context.
-    async with lifespan(app):
-        ready.set_result(None)
-        await stop
 
 
 def _error_mapper(
