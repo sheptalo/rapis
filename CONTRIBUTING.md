@@ -32,7 +32,7 @@ uv run --no-sync granian examples.lobby.main:app
 ## Make a change
 
 - For routing or request handling changes, start with the
-  [request handling guide](docs/request-handling.md). Add a test in
+  [request handling guides](https://github.com/sheptalo/rapis/wiki). Add a test in
   [tests/](tests/) that exercises the affected request and checks the
   status, headers or body.
 - For a public API change, update the relevant docstrings and any affected
