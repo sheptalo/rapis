@@ -4,6 +4,7 @@
 [![Current version](https://img.shields.io/pypi/v/rapis?color=%2334D058&label=PyPI)](https://pypi.org/project/rapis)
 [![Current status](https://img.shields.io/pypi/status/rapis)](https://pypi.org/project/rapis)
 ![PyPI - Downloads](https://img.shields.io/pypi/dm/rapis)
+[![HttpArena HTTP/1.1 Python Experimental](https://img.shields.io/endpoint?url=https://http-arena.com/badge/rapis/h1-python-with-tuned.json&label=HttpArena%20H%2F1.1%20Python%20Experimental)](https://http-arena.com/#type=experimental&tuned=1&lang=Python)
 
 Rapis is a small async HTTP framework for [RSGI](https://github.com/emmett-framework/granian/blob/master/docs/spec/RSGI.md).
 It runs on Granian, uses [msgspec](https://msgspec.dev/) for JSON validation
@@ -77,5 +78,7 @@ The C extension is not included in that percentage.
   middleware, and the public API.
 - [Dishka integration](https://github.com/sheptalo/rapis/tree/main/examples/dishka_integration) shows how to inject an
   application-scoped dependency into a route handler.
-- [Benchmarks](https://github.com/sheptalo/rapis/tree/main/benchmarks) compare in-process overhead, HTTP latency,
-  and throughput with FastAPI, Litestar, and BlackSheep.
+- [In-process benchmarks](https://github.com/sheptalo/rapis/tree/main/benchmarks) compare request overhead with
+  FastAPI, Litestar, and BlackSheep.
+- [HttpArena HTTP/1.1 Python rankings](https://http-arena.com/#type=experimental,emerging,flagship&tuned=1&lang=Python)
+  compare end-to-end HTTP performance across Python frameworks, including tuned entries.
