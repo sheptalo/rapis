@@ -43,8 +43,10 @@ class App:
     shutdown. Granian invokes it once per process worker. The factory
     accepts this app; code before `yield` runs at startup and code after
     `yield` runs at shutdown. It is not invoked by `build()` or direct
-    request calls. Embedded and shared-app thread workers are not
-    supported with lifespan.
+    request calls. Share worker-local resources explicitly, for example
+    through middleware and `request.state`; context variables set in
+    lifespan do not automatically propagate to request tasks. Embedded
+    and shared-app thread workers are not supported with lifespan.
     """
 
     def __init__(
