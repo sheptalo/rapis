@@ -23,10 +23,10 @@ pip install 'rapis[standard]'
 Save this as `main.py`:
 
 ```python
-from rapis import App, MsgSpecParser, Router
+from rapis import App, QueryParser, Router
 
 router = Router()
-router.parser = MsgSpecParser()
+router.parser = QueryParser()
 
 
 @router.get("/items/{item_id}")
@@ -85,6 +85,10 @@ Use `FromBody[T]` for JSON, including entire `msgspec.Struct` bodies.
 Source annotations work alongside explicit parser decorators and router defaults
 for the other parameters; unmarked parameters still need an existing source or a
 Python default. Place optional and collection types inside the source annotation.
+
+For explicit decorators or router defaults, use `QueryParser`, `BodyParser`,
+`HeaderParser` or `CookieParser`. Each accepts optional `fields`.
+`MsgSpecParser` remains available but is deprecated and will be removed in 0.4.0.
 
 Parameters annotated with `Annotated[T, msgspec.Meta(...)]` keep their
 validation constraints for path, query, JSON, headers, cookies and multipart

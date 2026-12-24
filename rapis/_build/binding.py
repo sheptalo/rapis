@@ -7,7 +7,7 @@ import msgspec
 
 from rapis._annotations import _Source, strip_annotated
 from rapis.exceptions import BuildError
-from rapis.parser import MsgSpecParser
+from rapis.parser import _SOURCE_PARSERS
 from rapis.types import (
     PARAM,
     Middleware,
@@ -86,7 +86,7 @@ def _lower_sources(
         lowered.append(p)
     return lowered, [
         *parsers,
-        *(MsgSpecParser(source.value, fields=fields) for source, fields in groups.items()),
+        *(_SOURCE_PARSERS[source.value](fields=fields) for source, fields in groups.items()),
     ]
 
 

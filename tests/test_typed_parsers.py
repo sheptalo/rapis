@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from types import SimpleNamespace
 from typing import Annotated, get_origin
@@ -9,16 +10,20 @@ import pytest
 
 from rapis import (
     App,
+    BodyParser,
     BuildError,
+    CookieParser,
     FromBody,
     FromCookie,
     FromHeader,
     FromQuery,
     Handler,
+    HeaderParser,
     MsgSpecParser,
     MultipartParser,
     Param,
     Parser,
+    QueryParser,
     Request,
     Response,
     Router,
@@ -451,6 +456,7 @@ def test_unknown_source_is_rejected() -> None:
         MsgSpecParser("form")
 
 
+@pytest.mark.filterwarnings("error:MsgSpecParser is deprecated")
 def test_source_annotations_compose_and_keep_validation() -> None:
     router = Router()
 
@@ -619,3 +625,107 @@ def test_source_annotation_conflict(conflict: str) -> None:
     router.get(path)(handler)
     with pytest.raises(BuildError, match="conflicting sources.*value"):
         App(router).build()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_concrete_parser_decorators_match_legacy(legacy: bool) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        if legacy:
+            query = MsgSpecParser("query", fields=("tag",))
+            body = MsgSpecParser("body", fields=("count",))
+            header = MsgSpecParser("headers", fields=("x_tag",))
+            cookie = MsgSpecParser("cookies", fields=("session",))
+        else:
+            query = QueryParser(fields=("tag",))
+            body = BodyParser(fields=("count",))
+            header = HeaderParser(fields=("x_tag",))
+            cookie = CookieParser(fields=("session",))
+    assert len(caught) == (4 if legacy else 0)
+    assert all(
+        issubclass(w.category, DeprecationWarning)
+        and "0.4.0" in str(w.message)
+        for w in caught
+    )
+    assert body.needs_body
+    assert not query.needs_body
+    assert not header.needs_body
+    assert not cookie.needs_body
+
+    router = Router()
+
+    @router.post("/")
+    @query
+    @body
+    @header
+    @cookie
+    async def handler(
+        tag: list[int],
+        count: Annotated[int, msgspec.Meta(ge=1)],
+        x_tag: list[str],
+        session: int = 0,
+    ) -> list:
+        return [tag, count, x_tag, session]
+
+    app = App(router)
+    headers = [
+        ("X-Tag", "a,b"),
+        ("x-tag", "c"),
+        ("Cookie", "session=7"),
+    ]
+    assert call(
+        app,
+        method="POST",
+        query="tag=1&tag=2",
+        body=b'{"count":3}',
+        headers=headers,
+    ) == (200, b'[[1,2],3,["a,b","c"],7]')
+    assert (
+        call(
+            app,
+            method="POST",
+            query="tag=1",
+            body=b'{"count":0}',
+            headers=headers,
+        )[0]
+        == 400
+    )
+    assert call(
+        app,
+        method="POST",
+        query="tag=1",
+        body=b'{"count":3}',
+        headers=headers[:2],
+    ) == (200, b'[[1],3,["a,b","c"],0]')
+
+
+def test_legacy_parser_subclass_and_mutable_fields() -> None:
+    class LegacyParser(MsgSpecParser):
+        def build(self, params: list[Param]) -> Callable[[Request], dict]:
+            parse = super().build(params)
+
+            def wrapped(request: Request) -> dict:
+                result = parse(request)
+                result["x_count"] += 1
+                return result
+
+            return wrapped
+
+    with pytest.warns(DeprecationWarning, match="0.4.0"):
+        parser = LegacyParser(fields=("other",))
+    parser.source = "headers"
+    parser.fields = ("x_count",)
+    parser.max_body_size = 100
+    assert parser.source == "headers"
+    assert parser.fields == ("x_count",)
+    assert parser.max_body_size == 100
+    assert not parser.needs_body
+
+    router = Router()
+
+    @router.get("/")
+    @parser
+    async def handler(x_count: int) -> int:
+        return x_count
+
+    assert call(App(router), headers=[("X-Count", "3")]) == (200, b"4")

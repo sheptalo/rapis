@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Sequence
 from http.cookies import CookieError, SimpleCookie
 from types import UnionType
@@ -20,44 +21,57 @@ def _is_collection(tp: Any) -> bool:
     return (origin or tp) in (list, tuple, set, frozenset, Sequence)
 
 
-class MsgSpecParser(Parser):
-    """Bind and validate query strings, JSON bodies, headers or cookies.
+def _model(params: list[Param]) -> type[msgspec.Struct]:
+    return msgspec.defstruct(
+        "Params",
+        [
+            (p.name, p.type) if p.required else (p.name, p.type, p.default)
+            for p in params
+        ],
+        kw_only=True,
+    )
 
-    Assign `MsgSpecParser()` to `router.parser` for a query default,
-    or decorate a route with `@MsgSpecParser("body")` to read JSON.
-    Pass `fields=("limit",)` to target specific handler arguments, or
-    annotate them with `FromQuery[T]`, `FromBody[T]`, `FromHeader[T]`
-    or `FromCookie[T]` for parameter-level source selection.
-    When a body parser is assigned a single `msgspec.Struct` parameter,
-    the entire JSON document is decoded into that struct.
 
-    Query scalars use the last value (as in `request.query`). Collection
-    annotations, such as `list[int]` and `tuple[str, ...]`, receive all
-    values in order, even a single value. Missing values use the usual
-    msgspec defaults and validation.
+class QueryParser(Parser):
+    """Bind typed query parameters.
 
-    Use `@MsgSpecParser("headers", fields=("x_request_id",))` to bind
-    `X-Request-Id`. Header names are case-insensitive; underscores in
-    argument names become hyphens. Scalar headers use the first value,
-    and collections receive all field occurrences without splitting commas.
-    Use `@MsgSpecParser("cookies", fields=("session",))` to bind the named
-    cookie. Cookie names are case-sensitive, and duplicate names use
-    the last parsed value. All sources support msgspec's Annotated
-    constraints and use its validation errors for invalid values.
+    Assign to `router.parser` as a default, use as a route decorator
+    with optional `fields`, or annotate parameters with `FromQuery[T]`.
+    Scalars use the last value (as in `request.query`); collections
+    receive all values in order. Missing values use msgspec defaults.
     """
 
-    def __init__(
-        self, source: str = "query", fields: Sequence[str] | None = None
-    ) -> None:
-        if source not in ("query", "body", "headers", "cookies"):
-            raise ValueError(f"unknown source {source!r}")
-        self.source = source
+    needs_body = False
+
+    def __init__(self, fields: Sequence[str] | None = None) -> None:
         self.fields = fields
-        self.needs_body = source == "body"
 
     def build(self, params: list[Param]) -> ParserCallable:
-        asdict = msgspec.structs.asdict
-        if self.source == "body" and len(params) == 1:
+        model = _model(params)
+        convert, asdict = msgspec.convert, msgspec.structs.asdict
+        repeated = {p.name for p in params if _is_collection(p.type)}
+        if not repeated:
+            return lambda req: asdict(convert(req.query, model, strict=False))
+        return lambda req: asdict(
+            convert(_query_values(req, repeated), model, strict=False)
+        )
+
+
+class BodyParser(Parser):
+    """Bind a JSON request body using msgspec.
+
+    Use as a route decorator with optional `fields`, or annotate
+    parameters with `FromBody[T]`. A single msgspec.Struct parameter
+    receives the entire JSON document; other fields are read by name.
+    """
+
+    needs_body = True
+
+    def __init__(self, fields: Sequence[str] | None = None) -> None:
+        self.fields = fields
+
+    def build(self, params: list[Param]) -> ParserCallable:
+        if len(params) == 1:
             (p,) = params
             tp = strip_annotated(p.type)
             if isinstance(tp, type) and issubclass(tp, msgspec.Struct):
@@ -68,42 +82,91 @@ class MsgSpecParser(Parser):
                 return lambda req: {
                     name: decode(req.body) if req.body else default
                 }
-        model = msgspec.defstruct(
-            "Params",
-            [
-                (p.name, p.type) if p.required else (p.name, p.type, p.default)
-                for p in params
-            ],
-            kw_only=True,
+        decode = msgspec.json.Decoder(_model(params)).decode
+        asdict = msgspec.structs.asdict
+        return lambda req: asdict(decode(req.body or b"{}"))
+
+
+class HeaderParser(Parser):
+    """Bind typed HTTP header values.
+
+    Use as a route decorator with optional `fields`, or annotate
+    parameters with `FromHeader[T]`. Names are case-insensitive;
+    underscores map to hyphens. Scalars use the first value, while
+    collections receive all field occurrences without splitting commas.
+    """
+
+    needs_body = False
+
+    def __init__(self, fields: Sequence[str] | None = None) -> None:
+        self.fields = fields
+
+    def build(self, params: list[Param]) -> ParserCallable:
+        model = _model(params)
+        convert, asdict = msgspec.convert, msgspec.structs.asdict
+        names = [
+            (p.name, p.name.replace("_", "-").lower(), _is_collection(p.type))
+            for p in params
+        ]
+        return lambda req: asdict(
+            convert(_header_values(req, names), model, strict=False)
         )
-        if self.source == "body":
-            decode = msgspec.json.Decoder(model).decode
-            return lambda req: asdict(decode(req.body or b"{}"))
-        convert = msgspec.convert
-        if self.source == "query":
-            repeated = {p.name for p in params if _is_collection(p.type)}
-            if not repeated:
-                return lambda req: asdict(
-                    convert(req.query, model, strict=False)
-                )
-            return lambda req: asdict(
-                convert(_query_values(req, repeated), model, strict=False)
-            )
-        if self.source == "headers":
-            names = [
-                (
-                    p.name,
-                    p.name.replace("_", "-").lower(),
-                    _is_collection(p.type),
-                )
-                for p in params
-            ]
-            return lambda req: asdict(
-                convert(_header_values(req, names), model, strict=False)
-            )
+
+
+class CookieParser(Parser):
+    """Bind typed cookie values.
+
+    Use as a route decorator with optional `fields`, or annotate
+    parameters with `FromCookie[T]`. Names are case-sensitive and
+    duplicate names use the last parsed value.
+    """
+
+    needs_body = False
+
+    def __init__(self, fields: Sequence[str] | None = None) -> None:
+        self.fields = fields
+
+    def build(self, params: list[Param]) -> ParserCallable:
+        model = _model(params)
+        convert, asdict = msgspec.convert, msgspec.structs.asdict
         return lambda req: asdict(
             convert(_cookie_values(req), model, strict=False)
         )
+
+
+_SOURCE_PARSERS = {
+    "query": QueryParser,
+    "body": BodyParser,
+    "headers": HeaderParser,
+    "cookies": CookieParser,
+}
+
+
+class MsgSpecParser(Parser):
+    """Deprecated compatibility parser; scheduled for removal in 0.4.0.
+
+    Use `QueryParser`, `BodyParser`, `HeaderParser`, or `CookieParser`
+    instead. Existing source and fields settings are supported.
+    """
+
+    def __init__(
+        self, source: str = "query", fields: Sequence[str] | None = None
+    ) -> None:
+        if source not in _SOURCE_PARSERS:
+            raise ValueError(f"unknown source {source!r}")
+        warnings.warn(
+            "MsgSpecParser is deprecated and will be removed in 0.4.0. "
+            "Use QueryParser, BodyParser, HeaderParser or CookieParser "
+            "instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        self.source = source
+        self.fields = fields
+        self.needs_body = source == "body"
+
+    def build(self, params: list[Param]) -> ParserCallable:
+        return _SOURCE_PARSERS[self.source](fields=self.fields).build(params)
 
 
 def _query_values(req: Request, repeated: set[str]) -> dict[str, Any]:
