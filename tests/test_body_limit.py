@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from rapis import App, MsgSpecParser, Router
+from rapis import App, MsgSpecParser, Request, Router
 
 
 class Proto:
@@ -137,3 +137,18 @@ def test_routes_without_selected_body_parser_do_not_read_body() -> None:
 def test_invalid_app_limit(limit: int) -> None:
     with pytest.raises(ValueError, match="max_body_size"):
         App(Router(), max_body_size=limit)
+
+
+def test_single_chunk_body_needs_no_copy() -> None:
+    router = Router()
+    data = b'{"value":7}'
+
+    @router.post("/")
+    @MsgSpecParser("body")
+    async def handler(value: int, request: Request) -> int:
+        assert request.body == data
+        assert request.body is data
+        return value
+
+    proto = call(App(router), [data])
+    assert (proto.status, proto.payload) == (200, b"7")

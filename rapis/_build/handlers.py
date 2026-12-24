@@ -115,9 +115,19 @@ def _pipeline(
 
 
 async def _read_bounded_body(req: Request, limit: int) -> bytes:
-    body = bytearray()
+    first: bytes | None = None
+    body: bytearray | None = None
     async for chunk in req.proto:
+        if body is None:
+            if first is None:
+                if len(chunk) > limit:
+                    raise HTTPError(413, "Request body too large")
+                first = chunk
+                continue
+            # Allocate an accumulator only for a multi-chunk body.
+            body = bytearray(first)
+            first = None
         if len(body) + len(chunk) > limit:
             raise HTTPError(413, "Request body too large")
         body.extend(chunk)
-    return bytes(body)
+    return bytes(body) if body is not None else (first or b"")
