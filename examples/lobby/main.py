@@ -33,7 +33,9 @@ async def create_room(data: FromBody[CreateRoom]) -> Room:
 
 
 @router.get("/{room_id}")
-async def get_room(room_id: int, include_members: FromQuery[bool] = False) -> Room:
+async def get_room(
+    room_id: int, include_members: FromQuery[bool] = False
+) -> Room:
     room = rooms.get(room_id)
     if room is None:
         raise HTTPError(HTTPStatus.NOT_FOUND, "Room not found")
