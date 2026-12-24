@@ -1,7 +1,9 @@
 import asyncio
+import functools
 import gzip
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -749,3 +751,113 @@ def test_gzip_reads_repeated_accept_encoding_fields() -> None:
         App(router), headers=RequestHeaders({"accept-encoding": "br"})
     )
     assert gzip.decompress(proto.payload) == b"data"
+
+
+@pytest.mark.parametrize("count", [2, 10, 64])
+def test_disjoint_terminal_routes_preserve_dispatch(count: int) -> None:
+    router = Router()
+
+    async def terminal(value: str) -> Response:
+        return Response(body=value.encode())
+
+    prefixes = ["/root", "/root/nested"] + [
+        f"/api/r{i}/details" for i in range(count - 2)
+    ]
+    for prefix in prefixes:
+        router.get(prefix + "/{value}")(terminal)
+
+    @router.route("/root/{value}")
+    async def wildcard(value: str) -> Response:
+        return Response(202, body=value.encode())
+
+    @router.post("/root/static")
+    async def static() -> Response:
+        return Response(201)
+
+    app = App(router)
+    for prefix in prefixes:
+        assert call(app, path=prefix + "/value").payload == b"value"
+        assert call(app, path=prefix + "/").status == 404
+    assert call(app, path="/root/deeper/value").status == 404
+    assert call(app, "PATCH", "/root/value").status == 202
+    denied = call(app, "POST", "/root/nested/value")
+    assert (denied.status, denied.headers) == (405, [("allow", "GET")])
+    assert call(app, "GET", "/root/static").status == 405
+    assert call(app, "POST", "/root/static").status == 201
+
+
+def test_overlapping_terminal_routes_keep_registration_order() -> None:
+    router = Router()
+
+    @router.get("/items/{item_id}")
+    async def first(item_id: str) -> Response:
+        return Response(body=f"first:{item_id}".encode())
+
+    @router.get("/items/{name}")
+    async def second(name: str) -> Response:
+        return Response(body=f"second:{name}".encode())
+
+    assert call(App(router), path="/items/hello").payload == b"first:hello"
+
+
+def test_path_binding_preserves_kwargs_order_and_request_state() -> None:
+    router = Router()
+    seen: list[tuple[str, ...]] = []
+    after: list[dict[str, str]] = []
+
+    class Observe:
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            response = await handler(request)
+            after.append(request.path_params.copy())
+            return response
+
+    router.outer_middlewares.append(Observe())
+
+    def observe(
+        func: Callable[..., Awaitable[Response]],
+    ) -> Callable[..., Awaitable[Response]]:
+        @functools.wraps(func)
+        async def wrapped(**kwargs: str) -> Response:
+            seen.append(tuple(kwargs))
+            kwargs["x"] = "changed"
+            return await func(**kwargs)
+
+        return wrapped
+
+    @router.get("/same/{x}/{y}")
+    @observe
+    async def same(*, x: str, y: str) -> Response:
+        return Response(body=f"{x}/{y}".encode())
+
+    @router.get("/reverse/{x}/{y}")
+    @observe
+    async def reverse(*, y: str, x: str) -> Response:
+        return Response(body=f"{x}/{y}".encode())
+
+    app = App(router)
+    assert call(app, path="/same/a/b").payload == b"changed/b"
+    assert call(app, path="/reverse/a/b").payload == b"changed/b"
+    assert seen == [("x", "y"), ("y", "x")]
+    assert after == [{"x": "a", "y": "b"}] * 2
+
+
+def test_path_binding_filters_inner_middleware_changes() -> None:
+    router = Router()
+
+    class Mutate:
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            request.path_params["x"] = "changed"
+            request.path_params["extra"] = "not a handler argument"
+            return await handler(request)
+
+    router.middlewares.append(Mutate())
+
+    @router.get("/{x}")
+    async def item(x: str) -> Response:
+        return Response(body=x.encode())
+
+    assert call(App(router), path="/original").payload == b"changed"

@@ -32,9 +32,12 @@ class RouteGroups:
     groups: _Groups | None
     subgroups: _Subgroups
     fallback: Group
+    terminals: dict[str, _TerminalParam] | None = None
 
 
 def group_routes(dynamic: dict[str, dict[str, Any]]) -> RouteGroups:
+    if terminals := _terminal_groups(dynamic):
+        return RouteGroups(0, None, None, {}, _alternation(()), terminals)
     if len(dynamic) < _GROUPS_FROM:
         return RouteGroups(
             0, None, None, {}, _group_matcher(list(dynamic.items()))
@@ -155,3 +158,19 @@ def _alternation(routes: Iterable[tuple[str, dict[str, Any]]]) -> Matcher:
         )
         by_last[group] = (table, groups)
     return re.compile("|".join(alternatives) or "(?!)").fullmatch, by_last
+
+
+def _terminal_groups(
+    dynamic: dict[str, dict[str, Any]],
+) -> dict[str, _TerminalParam] | None:
+    if len(dynamic) < 2:
+        return None
+    terminals: dict[str, _TerminalParam] = {}
+    for path, table in dynamic.items():
+        prefix, sep, last = path.rpartition("/")
+        if not sep or "{" in prefix or not (param := PARAM.fullmatch(last)):
+            return None
+        if prefix in terminals:
+            return None
+        terminals[prefix] = _TerminalParam(prefix, param[1], table)
+    return terminals

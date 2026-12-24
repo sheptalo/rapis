@@ -1,6 +1,7 @@
 """Bind handler arguments from the request, path, middleware and parsers."""
 
 from collections.abc import Sequence
+from operator import attrgetter
 from typing import Any
 
 import msgspec
@@ -45,6 +46,14 @@ def build_binding(
     if state_names:
         steps.append(_put_state(state_names))
     used = [pr for pr in parsers if per_parser[id(pr)]]
+    if (
+        not inner
+        and not used
+        and found
+        and [p.name for p in params] == found
+        and all(p.type is str for p in params)
+    ):
+        return attrgetter("path_params"), []
     parsed = [pr.build(per_parser[id(pr)]) for pr in used]
     return _compose(steps, parsed), used
 

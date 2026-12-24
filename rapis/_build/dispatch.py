@@ -4,7 +4,7 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
-from rapis._build.grouping import Group, RouteGroups
+from rapis._build.grouping import Group, RouteGroups, _TerminalParam
 from rapis.responses import method_not_allowed, not_found
 from rapis.types import Handler, Request
 
@@ -12,6 +12,8 @@ from rapis.types import Handler, Request
 def build_resolver(
     static: dict[str, dict[str, Any]], dynamic: RouteGroups
 ) -> Callable[[Request], Handler]:
+    if terminals := dynamic.terminals:
+        return _terminal_resolver(static, terminals)
     groups = dynamic.groups
     start = dynamic.offset
     fallback = dynamic.fallback
@@ -56,6 +58,30 @@ def build_resolver(
                     return not_found
                 table = selected.table
                 req.path_params = {selected.name: value}
+        handler: Handler | None = table.get(scope.method) or table.get("*")
+        if handler is None:
+            allow = ", ".join(sorted(table))
+            return functools.partial(method_not_allowed, allow)
+        return handler
+
+    return resolve
+
+
+def _terminal_resolver(
+    static: dict[str, dict[str, Any]],
+    terminals: dict[str, _TerminalParam],
+) -> Callable[[Request], Handler]:
+    def resolve(req: Request) -> Handler:
+        scope = req.scope
+        path = scope.path
+        table = static.get(path)
+        if table is None:
+            prefix, sep, value = path.rpartition("/")
+            selected = terminals.get(prefix)
+            if selected is None or not sep or not value:
+                return not_found
+            table = selected.table
+            req.path_params = {selected.name: value}
         handler: Handler | None = table.get(scope.method) or table.get("*")
         if handler is None:
             allow = ", ".join(sorted(table))
