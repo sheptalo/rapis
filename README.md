@@ -53,6 +53,32 @@ curl 'http://127.0.0.1:8000/items/42?verbose=true'
 {"id":42,"verbose":true}
 ```
 
+## Request sources
+
+Combine typed arguments from different request sources with `fields`.
+Query collections such as `list[str]` receive repeated values in order.
+Header argument names replace underscores with hyphens; cookie names are
+case-sensitive.
+
+```python
+@router.get("/search")
+@MsgSpecParser("headers", fields=("x_request_id",))
+@MsgSpecParser("cookies", fields=("session",))
+@MsgSpecParser()
+async def search(
+    tag: list[str], x_request_id: str, session: str | None = None
+) -> dict:
+    return {"tags": tag, "request_id": x_request_id, "signed_in": session is not None}
+```
+
+```bash
+curl 'http://127.0.0.1:8000/search?tag=a&tag=b' -H 'X-Request-ID: demo'
+```
+
+Parameters annotated with `Annotated[T, msgspec.Meta(...)]` keep their
+validation constraints for path, query, JSON, headers, cookies and multipart
+parsing.
+
 ## Example: game lobby
 
 The [lobby example](https://github.com/sheptalo/rapis/tree/main/examples/lobby) shows typed JSON bodies, validation errors,

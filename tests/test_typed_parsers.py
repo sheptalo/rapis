@@ -1,0 +1,426 @@
+import asyncio
+import functools
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from types import SimpleNamespace
+from typing import Annotated, get_origin
+
+import msgspec
+import pytest
+
+from rapis import (
+    App,
+    Handler,
+    MsgSpecParser,
+    MultipartParser,
+    Param,
+    Parser,
+    Request,
+    Response,
+    Router,
+)
+
+
+class Proto:
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+        self.status = 0
+        self.payload = b""
+
+    async def __call__(self) -> bytes:
+        return self.body
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+
+    def response_bytes(
+        self, status: int, _headers: list[tuple[str, str]], body: bytes
+    ) -> None:
+        self.status, self.payload = status, body
+
+
+class Headers(dict[str, str]):
+    def __init__(self, pairs: list[tuple[str, str]]) -> None:
+        super().__init__(pairs)
+        self.pairs = pairs
+
+    def items(self) -> list[tuple[str, str]]:  # noqa: A003
+        return self.pairs
+
+
+def call(
+    app: App,
+    *,
+    path: str = "/",
+    method: str = "GET",
+    query: str = "",
+    body: bytes = b"",
+    headers: list[tuple[str, str]] | None = None,
+) -> tuple[int, bytes]:
+    proto = Proto(body)
+    scope = SimpleNamespace(
+        path=path,
+        method=method,
+        query_string=query,
+        headers=Headers(headers or []),
+    )
+    asyncio.run(app.__rsgi__(scope, proto))
+    return proto.status, proto.payload
+
+
+def test_annotated_query_and_path_constraints() -> None:
+    router = Router()
+
+    @router.get("/{id_}")
+    @MsgSpecParser()
+    async def handler(
+        id_: Annotated[int, msgspec.Meta(ge=1)],
+        limit: Annotated[int, msgspec.Meta(ge=1, le=10)],
+    ) -> dict[str, int]:
+        return {"id": id_, "limit": limit}
+
+    app = App(router)
+    assert call(app, path="/1", query="limit=3") == (
+        200,
+        b'{"id":1,"limit":3}',
+    )
+    assert call(app, path="/0", query="limit=3")[0] == 400
+    assert call(app, path="/1", query="limit=0")[0] == 400
+    assert call(app, path="/1", query="limit=11")[0] == 400
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [(b'{"value":null}', b"null"), (b'{"value":7}', b"7")],
+)
+def test_nullable_single_body_parameter(body: bytes, expected: bytes) -> None:
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("body")
+    async def handler(value: int | None) -> int | None:
+        return value
+
+    app = App(router)
+    assert call(app, method="POST", body=body) == (200, expected)
+    assert call(app, method="POST", body=b'{"value":"no"}')[0] == 400
+    assert call(app, method="POST", body=b"{}")[0] == 400
+
+
+def test_single_collection_and_annotated_body_parameters() -> None:
+    router = Router()
+
+    @router.post("/items")
+    @MsgSpecParser("body")
+    async def items(
+        values: Annotated[list[int], msgspec.Meta(min_length=2)],
+    ) -> list[int]:
+        return values
+
+    class Item(msgspec.Struct):
+        name: Annotated[str, msgspec.Meta(min_length=1)]
+
+    @router.post("/item")
+    @MsgSpecParser("body")
+    async def item(
+        value: Annotated[Item, msgspec.Meta(description="an item")],
+    ) -> str:
+        return value.name
+
+    app = App(router)
+    assert call(
+        app, method="POST", path="/items", body=b'{"values":[1,2]}'
+    ) == (200, b"[1,2]")
+    assert (
+        call(app, method="POST", path="/items", body=b'{"values":[1]}')[0]
+        == 400
+    )
+    assert call(app, method="POST", path="/item", body=b'{"name":"a"}') == (
+        200,
+        b'"a"',
+    )
+    assert (
+        call(app, method="POST", path="/item", body=b'{"name":""}')[0] == 400
+    )
+
+
+def test_query_collections_preserve_order_and_scalar_view() -> None:
+    router = Router()
+
+    @router.get("/")
+    @MsgSpecParser()
+    async def handler(
+        request: Request,
+        tag: list[str],
+        count: int,
+        pair: tuple[int, int],
+        nums: list[int] | None = None,
+    ) -> dict:
+        return {
+            "tag": tag,
+            "count": count,
+            "pair": pair,
+            "nums": nums,
+            "query": request.query,
+        }
+
+    app = App(router)
+    status, payload = call(
+        app, query="tag=a&tag=%D0%B1&tag=&count=1&count=2&pair=3&pair=4"
+    )
+    assert status == 200
+    assert msgspec.json.decode(payload) == {
+        "tag": ["a", "б", ""],
+        "count": 2,
+        "pair": [3, 4],
+        "nums": None,
+        "query": {"tag": "", "count": "2", "pair": "4"},
+    }
+    status, payload = call(app, query="tag=a&count=1&pair=3&pair=4&nums=8")
+    assert status == 200
+    assert msgspec.json.decode(payload)["nums"] == [8]
+    assert call(app, query="count=1&pair=3&pair=4")[0] == 400
+    assert call(app, query="tag=a&count=1&pair=3")[0] == 400
+    assert call(app, query="tag=a&count=1&pair=3&pair=%XX")[0] == 400
+
+
+def test_query_collection_constraints_and_defaults() -> None:
+    router = Router()
+
+    @router.get("/")
+    @MsgSpecParser()
+    async def handler(
+        tags: Annotated[Sequence[int], msgspec.Meta(min_length=2)],
+        optional: list[str] | None = None,
+    ) -> list:
+        return [tags, optional]
+
+    app = App(router)
+    assert call(app, query="tags=1&tags=2&optional=") == (200, b'[[1,2],[""]]')
+    assert call(app, query="tags=1&tags=2") == (200, b"[[1,2],null]")
+    assert call(app, query="tags=1")[0] == 400
+
+
+def test_collection_parser_respects_query_mutation() -> None:
+    router = Router()
+
+    class Change:
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            request.query["tag"] = "new"
+            request.query.pop("removed", None)
+            return await handler(request)
+
+    router.middlewares.append(Change())
+
+    @router.get("/")
+    @MsgSpecParser()
+    async def handler(
+        tag: list[str],
+        removed: list[str] | None = None,
+    ) -> list:
+        return [tag, removed]
+
+    assert call(App(router), query="tag=a&tag=b&removed=secret") == (
+        200,
+        b'[["new"],null]',
+    )
+
+
+def test_headers_cookies_query_body_and_state_compose() -> None:
+    router = Router()
+
+    class Supply:
+        provides = ("identity",)
+
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            request.state["identity"] = "di"
+            return await handler(request)
+
+    router.middlewares.append(Supply())
+
+    @router.post("/{item}")
+    @MsgSpecParser("headers", fields=("x_request_id", "x_tag"))
+    @MsgSpecParser("cookies", fields=("Session", "optional"))
+    @MsgSpecParser("body", fields=("count",))
+    @MsgSpecParser("query")
+    async def handler(
+        item: str,
+        identity: str,
+        request: Annotated[Request, "injection"],
+        x_request_id: Annotated[int, msgspec.Meta(ge=1)],
+        x_tag: list[str],
+        Session: int,  # noqa: N803
+        count: int,
+        q: int,
+        optional: str | None = None,
+    ) -> dict:
+        return {
+            "item": item,
+            "identity": identity,
+            "request": request.scope.path,
+            "request_id": x_request_id,
+            "tags": x_tag,
+            "session": Session,
+            "count": count,
+            "q": q,
+            "optional": optional,
+        }
+
+    app = App(router)
+    headers = [
+        ("X-Request-ID", "4"),
+        ("x-request-id", "5"),
+        ("X-Tag", "a,b"),
+        ("x-tag", "c"),
+        ("Cookie", "Session=7; session=8"),
+        ("cookie", "Session=9"),
+        ("x-ignored", "ignored"),
+    ]
+    status, payload = call(
+        app,
+        path="/item",
+        method="POST",
+        query="q=1&q=2",
+        body=b'{"count":3}',
+        headers=headers,
+    )
+    assert status == 200
+    assert msgspec.json.decode(payload) == {
+        "item": "item",
+        "identity": "di",
+        "request": "/item",
+        "request_id": 4,
+        "tags": ["a,b", "c"],
+        "session": 9,
+        "count": 3,
+        "q": 2,
+        "optional": None,
+    }
+    status, _ = call(
+        app,
+        path="/item",
+        method="POST",
+        query="q=2",
+        body=b'{"count":3}',
+        headers=headers[1:],
+    )
+    assert status == 200
+    status, _ = call(
+        app,
+        path="/item",
+        method="POST",
+        query="q=2",
+        body=b'{"count":3}',
+        headers=[("X-Request-ID", "0"), *headers[2:]],
+    )
+    assert status == 400
+
+
+def test_missing_invalid_and_quoted_cookie_values() -> None:
+    router = Router()
+
+    @router.get("/")
+    @MsgSpecParser("cookies")
+    async def handler(
+        session: Annotated[int, msgspec.Meta(ge=1)],
+        label: str = "",
+    ) -> list:
+        return [session, label]
+
+    app = App(router)
+    assert call(app, headers=[("Cookie", 'session=3; label="a b"')]) == (
+        200,
+        b'[3,"a b"]',
+    )
+    for cookie in ("Session=3", "session=0", "session=bad", "malformed"):
+        assert call(app, headers=[("cookie", cookie)])[0] == 400
+
+
+def test_header_default_missing_and_invalid() -> None:
+    router = Router()
+
+    @router.get("/")
+    @MsgSpecParser("headers")
+    async def handler(x_count: int, x_name: str = "default") -> list:
+        return [x_count, x_name]
+
+    app = App(router)
+    assert call(app, headers=[("X-Count", "9")]) == (200, b'[9,"default"]')
+    assert call(app)[0] == 400
+    assert call(app, headers=[("X-Count", "abc")])[0] == 400
+
+
+def test_annotated_request_and_response_and_custom_parser() -> None:
+    router = Router()
+
+    class Custom(Parser):
+        fields = ("value",)
+        needs_body = False
+
+        def build(self, params: list[Param]) -> Callable[[Request], dict]:
+            assert get_origin(params[0].type) is Annotated
+            return lambda req: {"value": int(req.scope.query_string)}
+
+    def wrapper(
+        func: Callable[..., Awaitable[Response]],
+    ) -> Callable[..., Awaitable[Response]]:
+        @functools.wraps(func)
+        async def wrapped(**kwargs: object) -> Response:
+            return await func(**kwargs)
+
+        return wrapped
+
+    @router.get("/")
+    @Custom()
+    @wrapper
+    async def handler(
+        *,
+        request: Annotated[Request, "inject"],
+        value: Annotated[int, msgspec.Meta(ge=1)],
+    ) -> Annotated[Response, "passthrough"]:
+        return Response(201, body=f"{request.scope.path}/{value}".encode())
+
+    @router.get("/none")
+    async def none() -> Annotated[None, "empty"]:
+        return None
+
+    app = App(router)
+    assert call(app, query="3") == (201, b"//3")
+    assert call(app, path="/none") == (204, b"")
+
+
+def test_annotated_multipart_collection() -> None:
+    router = Router()
+
+    @router.post("/")
+    @MultipartParser()
+    async def handler(
+        tag: Annotated[list[int], msgspec.Meta(min_length=2)],
+    ) -> list[int]:
+        return tag
+
+    app = App(router)
+    first = (
+        b'--boundary\r\nContent-Disposition: form-data; name="tag"'
+        b"\r\n\r\n1\r\n"
+    )
+    second = (
+        b'--boundary\r\nContent-Disposition: form-data; name="tag"'
+        b"\r\n\r\n2\r\n"
+    )
+    end = b"--boundary--\r\n"
+    headers = [("content-type", "multipart/form-data; boundary=boundary")]
+    assert call(
+        app, method="POST", headers=headers, body=first + second + end
+    ) == (200, b"[1,2]")
+    assert (
+        call(app, method="POST", headers=headers, body=first + end)[0] == 400
+    )
+
+
+def test_unknown_source_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown source"):
+        MsgSpecParser("form")

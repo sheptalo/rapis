@@ -5,6 +5,7 @@ from typing import Any
 
 import msgspec
 
+from rapis._annotations import strip_annotated
 from rapis.exceptions import BuildError
 from rapis.types import (
     PARAM,
@@ -61,7 +62,7 @@ def _distribute(
     request_names, path_params, state_names = [], [], []
     per_parser: dict[int, list[Param]] = {id(pr): [] for pr in parsers}
     for p in params:
-        if p.type is Request:
+        if strip_annotated(p.type) is Request:
             request_names.append(p.name)
         elif p.name in path_names:
             path_params.append(p)

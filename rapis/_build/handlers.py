@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, get_type_hints
 
+from rapis._annotations import strip_annotated
 from rapis._build.binding import build_binding
 from rapis.exceptions import HTTPError
 from rapis.serializer import json
@@ -39,7 +40,7 @@ def compile_handler(
 ) -> CompiledHandler:
     func = spec.func
     name = getattr(func, "__qualname__", repr(func))
-    hints = get_type_hints(func)
+    hints = get_type_hints(func, include_extras=True)
     params = [
         Param(n, hints.get(n, str), p.default)
         for n, p in inspect.signature(func).parameters.items()
@@ -51,7 +52,8 @@ def compile_handler(
 
     serializer = getattr(func, SERIALIZER_LITERAL, default_serializer) or json
     render = serializer.build(
-        hints.get("return", inspect.Parameter.empty), spec.status
+        strip_annotated(hints.get("return", inspect.Parameter.empty)),
+        spec.status,
     )
     body_parsers = [pr for pr in used if pr.needs_body]
     body_limit = min(

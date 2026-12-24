@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 
 import msgspec
 
+from rapis._annotations import strip_annotated
 from rapis.exceptions import HTTPError
 from rapis.types import Param, Parser, ParserCallable, Request
 
@@ -125,6 +126,7 @@ def _read_parts(
 
 
 def _is_list(tp: Any) -> bool:
+    tp = strip_annotated(tp)
     origin = get_origin(tp)
     if origin in (Union, UnionType):
         return any(_is_list(arg) for arg in get_args(tp))
