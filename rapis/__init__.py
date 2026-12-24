@@ -1,3 +1,4 @@
+from rapis._annotations import FromBody, FromCookie, FromHeader, FromQuery
 from rapis.app import App
 from rapis.exceptions import BuildError, HTTPError
 from rapis.middleware import CORSMiddleware, GZipMiddleware
@@ -22,6 +23,10 @@ __all__ = [
     "BuildError",
     "CORSMiddleware",
     "ExceptionHandler",
+    "FromBody",
+    "FromCookie",
+    "FromHeader",
+    "FromQuery",
     "GZipMiddleware",
     "HTTPError",
     "Handler",

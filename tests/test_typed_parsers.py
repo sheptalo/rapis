@@ -9,6 +9,11 @@ import pytest
 
 from rapis import (
     App,
+    BuildError,
+    FromBody,
+    FromCookie,
+    FromHeader,
+    FromQuery,
     Handler,
     MsgSpecParser,
     MultipartParser,
@@ -444,3 +449,173 @@ def test_annotated_multipart_collection() -> None:
 def test_unknown_source_is_rejected() -> None:
     with pytest.raises(ValueError, match="unknown source"):
         MsgSpecParser("form")
+
+
+def test_source_annotations_compose_and_keep_validation() -> None:
+    router = Router()
+
+    class Supply:
+        provides = ("identity",)
+
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            request.state["identity"] = "trusted"
+            return await handler(request)
+
+    router.middlewares.append(Supply())
+
+    @router.post("/{item}")
+    async def handler(
+        item: int,
+        identity: str,
+        request: Request,
+        tag: FromQuery[Annotated[list[str], msgspec.Meta(min_length=2)]],
+        x_request_id: Annotated[FromHeader[int], msgspec.Meta(ge=1)],
+        count: FromBody[Annotated[int, msgspec.Meta(ge=1)]],
+        label: FromBody[str],
+        session: FromCookie[str | None] = None,
+    ) -> dict:
+        return {
+            "item": item + count,
+            "identity": identity,
+            "path": request.scope.path,
+            "tags": tag,
+            "request_id": x_request_id,
+            "label": label,
+            "session": session,
+        }
+
+    app = App(router)
+    kwargs = {
+        "path": "/3",
+        "method": "POST",
+        "query": "tag=a&tag=b&identity=untrusted",
+        "body": b'{"count":7,"label":"ok"}',
+        "headers": [("X-Request-ID", "4"), ("Cookie", "session=abc")],
+    }
+    status, payload = call(app, **kwargs)
+    assert status == 200
+    assert msgspec.json.decode(payload) == {
+        "item": 10,
+        "identity": "trusted",
+        "path": "/3",
+        "tags": ["a", "b"],
+        "request_id": 4,
+        "label": "ok",
+        "session": "abc",
+    }
+    assert call(app, **(kwargs | {"query": "tag=a"}))[0] == 400
+    assert (
+        call(app, **(kwargs | {"headers": [("X-Request-ID", "0")]}))[0] == 400
+    )
+    assert (
+        call(app, **(kwargs | {"body": b'{"count":0,"label":"ok"}'}))[0] == 400
+    )
+
+
+def test_source_annotation_struct_body() -> None:
+    router = Router()
+
+    class Item(msgspec.Struct):
+        amount: Annotated[int, msgspec.Meta(ge=1)]
+
+    @router.post("/")
+    async def handler(
+        item: FromBody[Item], x_request_id: FromHeader[str]
+    ) -> list:
+        return [item.amount, x_request_id]
+
+    app = App(router)
+    assert call(
+        app,
+        method="POST",
+        body=b'{"amount":3}',
+        headers=[("x-request-id", "id")],
+    ) == (200, b'[3,"id"]')
+    assert (
+        call(
+            app,
+            method="POST",
+            body=b'{"amount":0}',
+            headers=[("x-request-id", "id")],
+        )[0]
+        == 400
+    )
+
+
+def test_source_annotation_with_default_and_custom_parser() -> None:
+    router = Router()
+    router.parser = MsgSpecParser()
+
+    class Custom(Parser):
+        fields = ("value",)
+        needs_body = False
+
+        def build(self, params: list[Param]) -> Callable[[Request], dict]:
+            assert [p.name for p in params] == ["value"]
+            return lambda _req: {"value": 7}
+
+    @router.get("/default")
+    async def default(x_count: FromHeader[int], q: int) -> list:
+        return [x_count, q]
+
+    @router.get("/custom")
+    @Custom()
+    @MsgSpecParser()
+    async def custom(value: int, q: int, tag: FromQuery[str]) -> list:
+        return [value, q, tag]
+
+    app = App(router)
+    assert call(
+        app, path="/default", query="q=8", headers=[("x-count", "3")]
+    ) == (200, b"[3,8]")
+    assert call(app, path="/custom", query="q=8&tag=a") == (200, b'[7,8,"a"]')
+
+
+def test_source_annotation_does_not_activate_query_default() -> None:
+    router = Router()
+
+    @router.get("/")
+    async def handler(value: FromQuery[int], unmarked: int = 5) -> list:
+        return [value, unmarked]
+
+    assert call(App(router), query="value=7&unmarked=99") == (200, b"[7,5]")
+
+    @router.get("/missing")
+    async def missing(value: FromQuery[int], unmarked: int) -> list:
+        return [value, unmarked]
+
+    with pytest.raises(BuildError, match="unmarked"):
+        App(router).build()
+
+
+@pytest.mark.parametrize(
+    "conflict", ["path", "state", "request", "parser", "multiple"]
+)
+def test_source_annotation_conflict(conflict: str) -> None:
+    router = Router()
+
+    class Supply:
+        provides = ("value",)
+
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            return await handler(request)
+
+    async def handler(value: FromQuery[int]) -> int:
+        return value
+
+    path = "/{value}" if conflict == "path" else "/"
+    if conflict == "state":
+        router.middlewares.append(Supply())
+    elif conflict == "request":
+        handler.__annotations__["value"] = FromQuery[Request]
+    elif conflict == "parser":
+        MsgSpecParser("headers", fields=("value",))(handler)
+    elif conflict == "multiple":
+        handler.__annotations__["value"] = FromQuery[FromHeader[int]]
+    router.get(path)(handler)
+    with pytest.raises(BuildError, match="conflicting sources.*value"):
+        App(router).build()

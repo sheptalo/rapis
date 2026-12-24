@@ -55,18 +55,20 @@ curl 'http://127.0.0.1:8000/items/42?verbose=true'
 
 ## Request sources
 
-Combine typed arguments from different request sources with `fields`.
+Select request sources directly in handler annotations.
 Query collections such as `list[str]` receive repeated values in order.
 Header argument names replace underscores with hyphens; cookie names are
 case-sensitive.
 
 ```python
+from rapis import FromCookie, FromHeader, FromQuery
+
+
 @router.get("/search")
-@MsgSpecParser("headers", fields=("x_request_id",))
-@MsgSpecParser("cookies", fields=("session",))
-@MsgSpecParser()
 async def search(
-    tag: list[str], x_request_id: str, session: str | None = None
+    tag: FromQuery[list[str]],
+    x_request_id: FromHeader[str],
+    session: FromCookie[str | None] = None,
 ) -> dict:
     return {
         "tags": tag,
@@ -78,6 +80,11 @@ async def search(
 ```bash
 curl 'http://127.0.0.1:8000/search?tag=a&tag=b' -H 'X-Request-ID: demo'
 ```
+
+Use `FromBody[T]` for JSON, including entire `msgspec.Struct` bodies.
+Source annotations work alongside explicit parser decorators and router defaults
+for the other parameters; unmarked parameters still need an existing source or a
+Python default. Place optional and collection types inside the source annotation.
 
 Parameters annotated with `Annotated[T, msgspec.Meta(...)]` keep their
 validation constraints for path, query, JSON, headers, cookies and multipart

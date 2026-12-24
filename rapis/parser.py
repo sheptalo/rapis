@@ -25,7 +25,9 @@ class MsgSpecParser(Parser):
 
     Assign `MsgSpecParser()` to `router.parser` for a query default,
     or decorate a route with `@MsgSpecParser("body")` to read JSON.
-    Pass `fields=("limit",)` to target specific handler arguments.
+    Pass `fields=("limit",)` to target specific handler arguments, or
+    annotate them with `FromQuery[T]`, `FromBody[T]`, `FromHeader[T]`
+    or `FromCookie[T]` for parameter-level source selection.
     When a body parser is assigned a single `msgspec.Struct` parameter,
     the entire JSON document is decoded into that struct.
 
