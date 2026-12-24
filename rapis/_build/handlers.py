@@ -36,6 +36,7 @@ def compile_handler(
     inner: tuple[Middleware, ...],
     default_parser: Parser | None,
     default_serializer: Serializer | None,
+    max_body_size: int | None,
 ) -> CompiledHandler:
     func = spec.func
     name = getattr(func, "__qualname__", repr(func))
@@ -62,6 +63,12 @@ def compile_handler(
         ),
         default=None,
     )
+    if body_parsers and max_body_size is not None:
+        body_limit = (
+            max_body_size
+            if body_limit is None
+            else min(max_body_size, body_limit)
+        )
     call = _pipeline(func, bind, bool(body_parsers), render, body_limit)
     for mw in reversed(inner):
         call = functools.partial(mw, call)

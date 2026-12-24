@@ -12,12 +12,16 @@ from rapis.router import Router
 from rapis.types import PARAM, Handler, Request
 
 
-def build_dispatch(router: Router) -> Callable[[Request], Handler]:
+def build_dispatch(
+    router: Router, max_body_size: int | None
+) -> Callable[[Request], Handler]:
     static: dict[str, dict[str, Any]] = {}
     dynamic: dict[str, dict[str, Any]] = {}
     for spec, prefix, inner, parser, serializer in walk_routes(router):
         path = prefix + spec.path
-        handler = compile_handler(spec, path, inner, parser, serializer)
+        handler = compile_handler(
+            spec, path, inner, parser, serializer, max_body_size
+        )
         routes = dynamic if PARAM.search(path) else static
         table = routes.setdefault(path, {})
         for method in spec.methods:
