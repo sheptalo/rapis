@@ -13,9 +13,9 @@ from typing import Any, Literal, Protocol
 import msgspec
 
 try:
-    from rapis._speedups import parse_query
+    from rapis._speedups import parse_query as parse_query
 except ImportError:
-    from rapis._query import parse_query
+    from rapis._query import parse_query as parse_query
 
 SERIALIZER_LITERAL = "__rapis_serializer__"
 PARSER_LITERAL = "__rapis_parsers__"
@@ -40,8 +40,6 @@ class HttpProtocol(Protocol):
     Call `await request.proto()` to read the full body manually when a
     parser has not already read it. Rapis sends the final `Response`
     through this protocol; handlers normally return rather than send it.
-    Direct body reads through this protocol bypass the application's
-    body-parser size limit.
     """
 
     async def __call__(self) -> bytes: ...
@@ -181,8 +179,7 @@ class Parser:
     assigned to this parser. Return a synchronous callable that accepts a
     `Request` and returns a dict of keyword arguments for the handler.
     Body parsers can set `max_body_size` to limit bytes while reading;
-    the smallest limit among the application cap and the route's
-    selected body parsers applies.
+    the smallest limit among the route's body parsers applies.
     """
 
     fields: Sequence[str] | None

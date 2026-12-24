@@ -2,44 +2,107 @@
 
 import re
 from collections import Counter
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from itertools import zip_longest
-from typing import Any
+from sys import intern
 
+from rapis._build.handlers import Target
 from rapis.types import PARAM, Dynamic, Matcher
 
 _GROUPS_FROM = 32
+_LONG_PREFIX = 512
 
 
 @dataclass(slots=True)
-class _TerminalParam:
+class Terminal:
     prefix: str
     name: str
-    table: dict[str, Any]
+    table: dict[str, Target]
 
 
-type _Routes = list[tuple[str, dict[str, Any]]]
-type Group = Matcher | _TerminalParam
+type TerminalRoutes = dict[str, Terminal]
+type _RoutesByPath = dict[str, dict[str, Target]]
+type _Route = tuple[str, dict[str, Target]]
+type _Routes = list[_Route]
+type _Buckets = dict[str | None, _Routes]
+type _Capture = tuple[str, int]
+type Group = Matcher | TerminalRoutes | Terminal
 type _Groups = dict[str | None, Group]
 type _Subgroups = dict[str | None, tuple[int, _Groups]]
+type _Match = Callable[[str], re.Match[str] | None]
+type _PriorityMatcher = tuple[_Match, dict[int | None, tuple[int, Dynamic]]]
+type _Ranked = dict[str | None, _PriorityMatcher]
+
+
+@dataclass(slots=True)
+class Overlap:
+    local: tuple[int, _Ranked]
+    shared: tuple[int | None, _Ranked]
+    first_shared: int
 
 
 @dataclass(slots=True)
 class RouteGroups:
-    index: int
-    offset: int | None
-    groups: _Groups | None
-    subgroups: _Subgroups
-    fallback: Group
+    index: int = 0
+    offset: int | None = None
+    groups: _Groups | None = None
+    subgroups: _Subgroups = field(default_factory=dict)
+    fallback: Matcher | TerminalRoutes = field(default_factory=dict)
+    overlap: Overlap | None = None
 
 
-def group_routes(dynamic: dict[str, dict[str, Any]]) -> RouteGroups:
+def group_routes(dynamic: _RoutesByPath) -> RouteGroups:
+    # For long mount points a short grouping key beats hashing the whole path.
+    long_prefixes = len(dynamic) >= _GROUPS_FROM and all(
+        path.rfind("/") >= _LONG_PREFIX for path in dynamic
+    )
+    if (
+        not long_prefixes
+        and (terminals := _terminal_routes(dynamic.items())) is not None
+    ):
+        return RouteGroups(fallback=terminals)
+    matchers = _Matchers()
     if len(dynamic) < _GROUPS_FROM:
-        return RouteGroups(
-            0, None, None, {}, _group_matcher(list(dynamic.items()))
-        )
+        return RouteGroups(fallback=matchers.compile(dynamic.items()))
 
+    index, start, buckets, shared = _buckets(dynamic)
+    if shared:
+        # Keep overlapping templates in registration order.
+        order = {path: i for i, path in enumerate(dynamic)}
+        if len(shared) * len(buckets) > 2 * len(dynamic):
+            # Index the shared routes once to avoid quadratic duplication.
+            pos, rest = _literal_buckets(shared) or (None, {None: shared})
+            return RouteGroups(
+                overlap=Overlap(
+                    (index, matchers.ranked(buckets, index, order)),
+                    (pos, matchers.ranked(rest, pos, order)),
+                    order[shared[0][0]],
+                )
+            )
+        for routes in buckets.values():
+            routes.extend(shared)
+            routes.sort(key=lambda route: order[route[0]])
+
+    groups: _Groups = {}
+    subgroups: _Subgroups = {}
+    for key, routes in buckets.items():
+        if terminal := _terminal_group(routes):
+            groups[key] = terminal
+        elif nested := _subgroup(routes, matchers):
+            subgroups[key] = nested
+        else:
+            groups[key] = matchers.compile(routes, index)
+    # Split once to the furthest selected segment for two-level groups.
+    offset = None if subgroups else start
+    return RouteGroups(
+        index, offset, groups, subgroups, matchers.compile(shared)
+    )
+
+
+def _buckets(
+    dynamic: _RoutesByPath,
+) -> tuple[int, int | None, _Buckets, _Routes]:
     paths = [path.split("/") for path in dynamic]
     first = start = 0
     for column in zip(*paths, strict=False):
@@ -49,24 +112,7 @@ def group_routes(dynamic: dict[str, dict[str, Any]]) -> RouteGroups:
         start += len(column[0]) + 1
     index = _group_index(paths, first)
     buckets, shared = _partition(paths, dynamic.items(), index)
-    if shared:
-        # Merge overlapping templates in registration order.
-        order = {path: i for i, path in enumerate(dynamic)}
-        for routes in buckets.values():
-            routes.extend(shared)
-            routes.sort(key=lambda route: order[route[0]])
-
-    groups: _Groups = {}
-    subgroups: _Subgroups = {}
-    for key, routes in buckets.items():
-        nested = _subgroup(routes)
-        if nested is None:
-            groups[key] = _group_matcher(routes)
-        else:
-            subgroups[key] = nested
-    # With two levels, split the URL once up to the furthest selected segment.
-    offset = start if index == first and not subgroups else None
-    return RouteGroups(index, offset, groups, subgroups, _alternation(shared))
+    return index, start if index == first else None, buckets, shared
 
 
 def _group_index(parts: list[list[str]], first: int) -> int:
@@ -96,10 +142,10 @@ def _literal_index(parts: list[list[str]], cost: int) -> int | None:
 
 def _partition(
     paths: list[list[str]],
-    routes: Iterable[tuple[str, dict[str, Any]]],
+    routes: Iterable[_Route],
     index: int,
-) -> tuple[dict[str | None, _Routes], _Routes]:
-    buckets: dict[str | None, _Routes] = {}
+) -> tuple[_Buckets, _Routes]:
+    buckets: _Buckets = {}
     shared = []
     for parts, route in zip(paths, routes, strict=True):
         key = parts[index] if index < len(parts) else None
@@ -110,48 +156,112 @@ def _partition(
     return buckets, shared
 
 
-def _subgroup(routes: _Routes) -> tuple[int, _Groups] | None:
-    if len(routes) < _GROUPS_FROM:
-        return None
-
-    # A segment may be literal within this group even if other groups use
-    # parameters there. Split once more without copying shared routes.
+def _literal_buckets(
+    routes: _Routes,
+) -> tuple[int, _Buckets] | None:
     paths = [path.split("/") for path, _ in routes]
     index = _literal_index(paths, len(routes) ** 2)
     if index is None:
         return None
     buckets, _ = _partition(paths, routes, index)
+    return index, buckets
+
+
+def _subgroup(
+    routes: _Routes, matchers: "_Matchers"
+) -> tuple[int, _Groups] | None:
+    # A segment may be literal within this group even if other groups use
+    # parameters there. Split once more without copying shared routes.
+    if len(routes) < _GROUPS_FROM or not (split := _literal_buckets(routes)):
+        return None
+    index, buckets = split
     return index, {
-        key: _group_matcher(items) for key, items in buckets.items()
+        key: _terminal_group(items) or matchers.compile(items, index)
+        for key, items in buckets.items()
     }
 
 
-def _group_matcher(routes: _Routes) -> Group:
-    # A single /literal/{param} template needs only an exact prefix check
-    # and a non-empty final segment. Overlapping routes keep their order.
-    if len(routes) == 1:
-        path, table = routes[0]
+def _terminal_group(routes: _Routes) -> Terminal | TerminalRoutes | None:
+    targets = _terminal_routes(routes)
+    if targets and len(targets) == 1:
+        return next(iter(targets.values()))
+    return targets
+
+
+def _terminal_routes(
+    routes: Iterable[_Route],
+) -> TerminalRoutes | None:
+    terminals: TerminalRoutes = {}
+    for path, table in routes:
         prefix, sep, last = path.rpartition("/")
-        if sep and "{" not in prefix and (param := PARAM.fullmatch(last)):
-            return _TerminalParam(prefix, param[1], table)
-    return _alternation(routes)
+        if not sep or "{" in prefix or not (param := PARAM.fullmatch(last)):
+            return None
+        # The first matching path owns all methods, including 405 responses.
+        terminals.setdefault(prefix, Terminal(prefix, intern(param[1]), table))
+    return terminals
 
 
-def _alternation(routes: Iterable[tuple[str, dict[str, Any]]]) -> Matcher:
-    alternatives: list[str] = []
-    by_last: dict[int | None, Dynamic] = {}
-    group = 0
-    for full_path, table in routes:
-        parts = PARAM.split(full_path)
-        groups = []
-        for name in parts[1::2]:
-            group += 1
-            groups.append((name, group))
-        alternatives.append(
-            "".join(
-                "([^/]+)" if i % 2 else re.escape(part)
-                for i, part in enumerate(parts)
+@dataclass(slots=True)
+class _Matchers:
+    """Share patterns and capture layouts only while compiling this router."""
+
+    captures: dict[tuple[_Capture, ...], list[_Capture]] = field(
+        default_factory=dict
+    )
+    patterns: dict[str, _Match] = field(default_factory=dict)
+
+    def ranked(
+        self, buckets: _Buckets, index: int | None, order: dict[str, int]
+    ) -> _Ranked:
+        ranked = {}
+        for key, routes in buckets.items():
+            match, by_last = self.compile(routes, index)
+            ranked[key] = (
+                match,
+                {
+                    last: (order[path], candidate)
+                    for (last, candidate), (path, _) in zip(
+                        by_last.items(), routes, strict=True
+                    )
+                },
             )
-        )
-        by_last[group] = (table, groups)
-    return re.compile("|".join(alternatives) or "(?!)").fullmatch, by_last
+        return ranked
+
+    def compile(
+        self, routes: Iterable[_Route], index: int | None = None
+    ) -> Matcher:
+        alternatives: list[str] = []
+        by_last: dict[int | None, Dynamic] = {}
+        group = 0
+        for path, table in routes:
+            groups = []
+            for name in PARAM.findall(path):
+                group += 1
+                groups.append((intern(name), group))
+            alternatives.append(_pattern(path, index))
+            by_last[group] = (
+                table,
+                self.captures.setdefault(tuple(groups), groups),
+            )
+        pattern = "|".join(alternatives) or "(?!)"
+        if pattern not in self.patterns:
+            self.patterns[pattern] = re.compile(pattern).fullmatch
+        return self.patterns[pattern], by_last
+
+
+def _pattern(path: str, index: int | None) -> str:
+    # Dispatch already checked this entire literal segment. Routes differing
+    # only in that segment can share one regular expression.
+    if index is None:
+        return _escape(path)
+    return "/".join(
+        "[^/]+" if i == index and part and "{" not in part else _escape(part)
+        for i, part in enumerate(path.split("/", index + 1))
+    )
+
+
+def _escape(path: str) -> str:
+    return "".join(
+        "([^/]+)" if i % 2 else re.escape(part)
+        for i, part in enumerate(PARAM.split(path))
+    )

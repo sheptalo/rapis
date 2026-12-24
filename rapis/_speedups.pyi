@@ -1,1 +1,9 @@
+from typing import Any
+
 def parse_query(qs: str, /) -> dict[str, str]: ...
+def bind_fields(
+    values: dict[str, str],
+    fields: tuple[tuple[str, Any] | tuple[str, Any, Any], ...],
+    /,
+) -> dict[str, Any] | None: ...
+def group_query(qs: str, keys: set[str], /) -> dict[str, list[str]] | None: ...

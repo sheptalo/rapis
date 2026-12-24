@@ -44,7 +44,8 @@ class GZipMiddleware:
 
         body = gzip.compress(response.body, self.compresslevel, mtime=0)
         compressed_headers = []
-        for name, value in headers:
+        for header in headers:
+            name, value = header
             key = name.lower()
             if key == "content-length":
                 continue
@@ -52,7 +53,7 @@ class GZipMiddleware:
             if key == "etag" and value.startswith('"'):
                 compressed_headers.append((name, f"W/{value}"))
             else:
-                compressed_headers.append((name, value))
+                compressed_headers.append(header)
         compressed_headers.extend(
             [("content-encoding", "gzip"), ("content-length", str(len(body)))]
         )
@@ -62,14 +63,14 @@ class GZipMiddleware:
 def _can_gzip(headers: Headers) -> bool:
     for name, value in headers:
         key = name.lower()
-        if key in (
+        if key in {
             "content-encoding",
             "content-range",
             "content-md5",
             "content-digest",
             "repr-digest",
             "digest",
-        ):
+        }:
             return False
         if (
             key == "content-type"
@@ -84,13 +85,11 @@ def _can_gzip(headers: Headers) -> bool:
 
 
 def _vary_on_encoding(headers: Headers) -> Headers:
-    if any(
-        part.strip().lower() in ("accept-encoding", "*")
-        for name, value in headers
-        if name.lower() == "vary"
-        for part in value.split(",")
-    ):
-        return headers
+    for name, value in headers:
+        if name.lower() == "vary":
+            for part in value.split(","):
+                if part.strip().lower() in ("accept-encoding", "*"):
+                    return headers
     return [*headers, ("vary", "Accept-Encoding")]
 
 
@@ -103,15 +102,17 @@ def _accepts_gzip(request: Request) -> bool:
     else:
         values = get_all("accept-encoding")
 
-    qualities: dict[str, float] = {}
+    allow = None
+    wildcard = False
     for value in values:
         for entry in value.split(","):
             coding, _, params = entry.partition(";")
             coding = coding.strip().lower()
-            if coding in ("gzip", "*"):
-                quality = _gzip_quality(params)
-                qualities[coding] = max(quality, qualities.get(coding, 0.0))
-    return qualities.get("gzip", qualities.get("*", 0.0)) > 0
+            if coding == "gzip":
+                allow = allow or _gzip_quality(params) > 0
+            elif coding == "*":
+                wildcard = wildcard or _gzip_quality(params) > 0
+    return wildcard if allow is None else allow
 
 
 def _gzip_quality(params: str) -> float:

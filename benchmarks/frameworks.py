@@ -21,10 +21,12 @@ import random
 import statistics
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from importlib.metadata import version
 from types import SimpleNamespace
 from typing import NamedTuple
+from unittest.mock import patch
 
 from blacksheep import Application
 from blacksheep.server.routing import Router as BlackSheepRouter
@@ -32,6 +34,7 @@ from fastapi import FastAPI
 from litestar import Litestar, get
 
 import rapis
+import rapis.parser
 import rapis.types
 from rapis._query import parse_query as python_parse_query
 
@@ -41,7 +44,7 @@ WARMUP_REQUESTS = 500
 RAPIS = "rapis"
 RAPIS_NO_C = "rapis (no C)"
 
-# Rapis binds its query parser at import time. Save it between runs.
+# Query parsing happens at request time. Argument binders are built once.
 NATIVE_QUERY = rapis.types.parse_query
 
 SIX_PARAMS = "a=1&b=2&c=3&d=4&e=5&f=6"
@@ -103,7 +106,7 @@ def rapis_apps() -> dict:
     router = rapis.Router()
 
     @router.get("/query")
-    @rapis.MsgSpecParser()
+    @rapis.QueryParser()
     async def query(skip: int = 0, limit: int = 10) -> None: ...
 
     apps["query"] = rapis.App(router)
@@ -111,7 +114,7 @@ def rapis_apps() -> dict:
     router = rapis.Router()
 
     @router.get("/query6")
-    @rapis.MsgSpecParser()
+    @rapis.QueryParser()
     async def query6(
         a: int = 0, b: int = 0, c: int = 0, d: int = 0, e: int = 0, f: int = 0
     ) -> None: ...
@@ -121,7 +124,7 @@ def rapis_apps() -> dict:
     router = rapis.Router()
 
     @router.get("/search")
-    @rapis.MsgSpecParser()
+    @rapis.QueryParser()
     async def search(q: str = "", page: int = 1) -> None: ...
 
     apps["search"] = rapis.App(router)
@@ -376,10 +379,16 @@ ASGI_FACTORIES = {
 VARIANTS = (RAPIS, RAPIS_NO_C, *ASGI_FACTORIES)
 
 
-def select_query_parser(variant: str) -> None:
-    rapis.types.parse_query = (
-        python_parse_query if variant == RAPIS_NO_C else NATIVE_QUERY
-    )
+@contextmanager
+def query_parser(variant: str) -> Iterator[None]:
+    if variant != RAPIS_NO_C:
+        yield
+        return
+    with (
+        patch.object(rapis.types, "parse_query", python_parse_query),
+        patch.object(rapis.parser, "_group_query", None),
+    ):
+        yield
 
 
 def print_versions(*extra: str) -> None:
@@ -505,10 +514,11 @@ async def time_batch(call: Callable, scopes: list) -> float:
 
 
 async def prepare_benchmarks() -> list[PreparedScenario]:
-    rapis_by_scenario = rapis_apps()
+    with patch.object(rapis.parser, "_bind_fields", None):
+        python_apps = rapis_apps()
     apps = {
-        RAPIS: rapis_by_scenario,
-        RAPIS_NO_C: rapis_by_scenario,
+        RAPIS: rapis_apps(),
+        RAPIS_NO_C: python_apps,
         **{name: factory() for name, factory in ASGI_FACTORIES.items()},
     }
     for app in apps["BlackSheep"].values():
@@ -517,8 +527,8 @@ async def prepare_benchmarks() -> list[PreparedScenario]:
     scenarios = [prepare_scenario(scenario, apps) for scenario in SCENARIOS]
     for scenario in scenarios:
         for variant, run in scenario.runs.items():
-            select_query_parser(variant)
-            await time_batch(run.call, run.scopes)
+            with query_parser(variant):
+                await time_batch(run.call, run.scopes)
             if run.status() != 204:
                 print(f"  {variant}: status {run.status()} instead of 204")
 
@@ -539,9 +549,10 @@ async def measure_scenario(
             await time_batch(copy_scope, scenario.asgi_scopes)
         )
         for variant in rng.sample(VARIANTS, len(VARIANTS)):
-            select_query_parser(variant)
             run = scenario.runs[variant]
-            samples[variant].append(await time_batch(run.call, run.scopes))
+            with query_parser(variant):
+                elapsed = await time_batch(run.call, run.scopes)
+            samples[variant].append(elapsed)
 
     # Subtract the fastest baseline for each interface from every round.
     for variant, times in samples.items():
@@ -572,7 +583,6 @@ async def main() -> None:
         best_times.append((scenario.name, best))
         ratios.append((scenario.name, relative))
         print(f"  {scenario.name}: done", file=sys.stderr)
-    select_query_parser(RAPIS)
 
     print_table("ns per request, best", best_times, ".0f")
     print_table("relative to rapis", ratios, ".2f")

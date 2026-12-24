@@ -149,8 +149,8 @@ through at the request level in rapis and BlackSheep and at the ASGI level
 in Litestar and FastAPI.
 
 Variants run in a shuffled order within each round. The `rapis (no C)`
-variant uses the same app with the pure-Python query parser
-(`rapis/_query.py`) instead of the C module.
+variant builds the same routes with Python argument binders and uses the
+pure-Python query parser (`rapis/_query.py`).
 
 ### In-process
 

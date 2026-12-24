@@ -1,15 +1,28 @@
 import asyncio
+import json
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from types import SimpleNamespace
-from urllib.parse import parse_qsl
+from typing import cast
+from urllib.parse import parse_qsl, urlencode
 
+import msgspec
 import pytest
 
-from rapis import App, BuildError, CORSMiddleware, MsgSpecParser, Router
+from rapis import (
+    App,
+    BuildError,
+    CORSMiddleware,
+    FromQuery,
+    MsgSpecParser,
+    Param,
+    QueryParser,
+    Router,
+)
 from rapis._build.grouping import _group_index, group_routes
 from rapis._query import parse_query as python_parse_query
-from rapis.types import parse_query
+from rapis.parser import _query_groups
+from rapis.types import Handler, ParserCallable, Request, Response, parse_query
 
 TOKENS = [
     *"ab1=&;%+ /2F?#xAf9",
@@ -30,6 +43,12 @@ def test_parse_query_matches_parse_qsl(
         for _ in range(20_000)
     ]
     cases.append("q=" + "%D0%BF" * 100)  # длиннее стекового буфера в C
+    cases.extend(
+        [
+            "a+b=1&%61%20b=c%2Bd&x=%26%3D",
+            "ключ=один+%2B+два&ключ=%D0%BF+%2B",
+        ]
+    )
     for qs in cases:
         expected = dict(parse_qsl(qs, keep_blank_values=True))
         got = parse(qs)
@@ -37,13 +56,43 @@ def test_parse_query_matches_parse_qsl(
         assert list(got) == list(expected), qs
 
 
+def test_repeated_query_matches_parse_qsl() -> None:
+    rng = random.Random(246)
+    names = {"q", "x", "a b", "ключ", ""}
+    tokens = ["q", "x", "a+b", "%71", "ключ", "unknown", ""]
+    samples = [
+        "q=&&x&=empty-key&q&",
+        "q=a%26b&x=%FF&%71=%2b+%20&unknown=skip",
+        "q=1&x=2&q=3&x=4",
+        "q=" + "%D0%BF" * 100,
+    ]
+    samples.extend(
+        "&".join(
+            rng.choice(tokens) + "=" + "".join(rng.choices(TOKENS, k=8))
+            for _ in range(rng.randint(0, 12))
+        )
+        for _ in range(500)
+    )
+    for qs in samples:
+        expected: dict[str, list[str]] = {}
+        for key, value in parse_qsl(qs, keep_blank_values=True):
+            if key in names:
+                expected.setdefault(key, []).append(value)
+        assert _query_groups(qs, names) == expected
+
+
 class Proto:
-    def __init__(self) -> None:
+    def __init__(self, request_body: bytes = b"") -> None:
+        self.request_body = request_body
         self.status = 0
         self.body = b""
 
     async def __call__(self) -> bytes:
-        return b""
+        return self.request_body
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self.request_body:
+            yield self.request_body
 
     def response_bytes(
         self, status: int, _headers: list[tuple[str, str]], body: bytes
@@ -51,13 +100,281 @@ class Proto:
         self.status, self.body = status, body
 
 
-def call(app: App, method: str, path: str) -> tuple[int, bytes]:
-    proto = Proto()
+def call(
+    app: App, method: str, path: str, query: str = "", body: bytes = b""
+) -> tuple[int, bytes]:
+    proto = Proto(body)
     scope = SimpleNamespace(
-        method=method, path=path, query_string="", headers={}
+        method=method, path=path, query_string=query, headers={}
     )
     asyncio.run(app.__rsgi__(scope, proto))
     return proto.status, proto.body
+
+
+def test_repeated_query_values_are_local_to_each_request() -> None:
+    router = Router()
+    router.parser = QueryParser()
+
+    @router.get("/")
+    async def read(
+        req: Request, q: FromQuery[list[str]], n: int
+    ) -> list[object]:
+        q.append("local")
+        return [q, n, req.query]
+
+    app = App(router)
+    for raw in ("q=a&%71=b&n=5&n=7", "q=a&q=b&n=7"):
+        assert call(app, "GET", "/", raw) == (
+            200,
+            b'[["a","b","local"],7,{"q":"b","n":"7"}]',
+        )
+
+
+def test_reused_query_binding_preserves_path_values_and_defaults() -> None:
+    router = Router()
+    router.parser = MsgSpecParser()
+
+    @router.get("/path/{q}/{page}")
+    @router.get("/first")
+    @router.get("/second")
+    async def read(*, q: str = "all", page: int = 1) -> list[str | int]:
+        return [q, page]
+
+    @router.post("/post")
+    @router.post("/post2")
+    @MsgSpecParser("body")
+    async def posted(*, q: str = "all", page: int = 1) -> list[str | int]:
+        return [q, page]
+
+    @router.get("/other")
+    async def other(*, q: str = "recent", page: int = 2) -> list[str | int]:
+        return [q, page]
+
+    app = App(router)
+    assert call(app, "GET", "/path/path/3", "q=query") == (200, b'["path",3]')
+    assert call(app, "GET", "/first", "q=a&q=b+c&page=9&extra=x") == (
+        200,
+        b'["b c",9]',
+    )
+    assert call(app, "GET", "/second") == (200, b'["all",1]')
+    assert call(app, "GET", "/other") == (200, b'["recent",2]')
+    assert call(app, "POST", "/post", "q=query", b'{"q":"body"}') == (
+        200,
+        b'["body",1]',
+    )
+    assert call(app, "POST", "/post2", body=b'{"page":"3"}')[0] == 400
+    assert call(app, "POST", "/post2", body=b'{"page":3}') == (
+        200,
+        b'["all",3]',
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "0",
+        "9999999999999999999",
+        "10000000000000000000",
+        "-5",
+        "-0",
+        "-01",
+        "-9223372036854775808",
+        "9" * 512,
+        "9" * 513,
+        "1e2",
+        "007",
+        "",
+        "a",
+        "1_2",
+        "１２",
+    ],
+)
+def test_mixed_query_matches_msgspec(raw: str) -> None:
+    router = Router()
+
+    @router.get("/")
+    @MsgSpecParser()
+    async def read(*, q: str, page: int) -> list[str | int]:
+        return [q, page]
+
+    values = {"q": "тест", "page": raw}
+    model = msgspec.defstruct(
+        "Params", [("q", str), ("page", int)], kw_only=True
+    )
+    status, body = call(App(router), "GET", "/", urlencode(values))
+    try:
+        expected = msgspec.convert(values, model, strict=False)
+    except msgspec.ValidationError as exc:
+        assert status == 400
+        assert json.loads(body) == {"detail": str(exc)}
+    else:
+        assert status == 200
+        assert json.loads(body) == list(msgspec.structs.astuple(expected))
+
+
+@pytest.mark.parametrize(
+    ("raw", "error"),
+    [
+        ("q=one&q=two+words&n=2", ValueError),
+        ("q=two+words&n=x", msgspec.ValidationError),
+    ],
+)
+def test_query_failure_keeps_the_parsed_values(
+    raw: str, error: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads = []
+
+    def counted(qs: str) -> dict[str, str]:
+        reads.append(qs)
+        return parse_query(qs)
+
+    monkeypatch.setattr("rapis.types.parse_query", counted)
+    router = Router()
+    router.parser = MsgSpecParser()
+
+    @router.get("/")
+    async def read(*, q: str, n: int) -> str:
+        raise ValueError(q * n)
+
+    def report(exc: Exception, request: Request) -> Response:
+        assert type(exc) is error
+        assert request.query is request.query
+        assert request.query == {"q": "two words", "n": raw[-1]}
+        return Response(409)
+
+    app = App(router, exception_handlers={error: report})
+    assert call(app, "GET", "/", raw)[0] == 409
+    assert reads == [raw]
+
+
+@pytest.mark.parametrize("path", ["/number", "/text"])
+def test_query_key_subclass_keeps_model_validation(path: str) -> None:
+    class Key(str):
+        pass
+
+    async def change(handler: Handler, request: Request) -> Response:
+        request.query[Key("q")] = "9"
+        return await handler(request)
+
+    router = Router()
+    router.parser = MsgSpecParser()
+    router.middlewares.append(change)
+
+    @router.get("/number")
+    async def number(q: int) -> int:
+        return q
+
+    @router.get("/text")
+    async def text(q: str) -> str:
+        return q
+
+    status, body = call(App(router), "GET", path)
+    assert status == 400
+    assert "key" in json.loads(body)["detail"]
+
+
+def test_model_hook_fields_keep_msgspec_validation() -> None:
+    router = Router()
+    router.parser = MsgSpecParser()
+
+    @router.get("/")
+    @router.get("/{__post_init__}/{q}")
+    async def read(__post_init__: str, q: int) -> str:
+        return __post_init__ * q
+
+    @router.get("/single")
+    async def single(__post_init__: str) -> str:
+        return __post_init__
+
+    app = App(router)
+    assert call(app, "GET", "/", "__post_init__=x&q=2")[0] == 400
+    # Ordinary path integers bypass model construction on each request.
+    assert call(app, "GET", "/x/2") == (200, b'"xx"')
+    assert call(app, "GET", "/x/-2")[0] == 400
+    assert call(app, "GET", "/single", "__post_init__=x")[0] == 400
+
+
+def test_query_alias_and_bool_use_model_conversion() -> None:
+    router = Router()
+    router.parser = MsgSpecParser()
+
+    @router.get("/alias")
+    async def alias(q: str, page: int = msgspec.field(name="p")) -> int:
+        return len(q) + page
+
+    @router.get("/flag")
+    async def flag(q: str, enabled: bool) -> str:
+        return q if enabled else ""
+
+    @router.get("/page")
+    async def page(page: int = msgspec.field(name="p")) -> int:
+        return page
+
+    @router.get("/text")
+    async def text(q: str = msgspec.field(name="s")) -> str:
+        return q
+
+    app = App(router)
+    assert call(app, "GET", "/alias", "q=a&p=3&page=5") == (200, b"4")
+    assert call(app, "GET", "/flag", "q=ok&enabled=false") == (200, b'""')
+    assert call(app, "GET", "/page", "p=3&page=5") == (200, b"3")
+    assert call(app, "GET", "/page", "page=5")[0] == 400
+    assert call(app, "GET", "/text", "q=a&s=b") == (200, b'"b"')
+
+
+def test_custom_query_parser_builds_each_route() -> None:
+    class Counted(MsgSpecParser):
+        calls = 0
+
+        def build(self, params: list[Param]) -> ParserCallable:
+            assert [p.name for p in params] == ["value"]
+            self.calls += 1
+            count = self.calls
+            return lambda _req: {"value": count}
+
+    router = Router()
+    router.parser = Counted()
+
+    @router.get("/two")
+    @router.get("/one")
+    async def read(value: int) -> int:
+        return value
+
+    app = App(router)
+    assert call(app, "GET", "/one") == (200, b"1")
+    assert call(app, "GET", "/two") == (200, b"2")
+
+
+def test_native_field_binding_declines_unsupported_values() -> None:
+    speedups = pytest.importorskip("rapis._speedups")
+
+    class Text(str):
+        pass
+
+    fields = (("q", str), ("page", int))
+    assert speedups.bind_fields({"q": "a", "page": "9"}, fields) == {
+        "q": "a",
+        "page": 9,
+    }
+
+    # Exercise the native entry point outside its typed Python contract.
+    group = cast(Callable[..., object], speedups.group_query)
+    assert group("q=one&q=two", {"q"}) == {"q": ["one", "two"]}
+    assert group("é=two", {"é"}) is None
+    assert group("q=one", ["q"]) is None
+    assert group(None, {"q"}) is None
+    assert group() is None
+    bind = cast(Callable[..., object], speedups.bind_fields)
+    for values in (
+        {"q": "a", "page": "01"},
+        {"q": Text("a"), "page": "9"},
+        {"q": "a", "page": True},
+        {"q": "a", "page": "9", 1: "ignored"},
+        {"q": "a", "page": "9", "\ud800": "ignored"},
+    ):
+        assert bind(values, fields) is None
+    for invalid in (None, (), 1, ("q",), ("q", bool), ([], int)):
+        assert bind({}, (invalid,)) is None
 
 
 def test_dynamic_routes_first_registered_wins() -> None:
@@ -356,8 +673,13 @@ def test_duplicate_route_fails_at_build() -> None:
     @router.get("/")
     async def second() -> None: ...
 
-    with pytest.raises(BuildError, match="ambiguous handlers for GET"):
+    @router.get("/")
+    async def third() -> None: ...
+
+    with pytest.raises(BuildError, match="ambiguous handlers for GET") as exc:
         App(router).build()
+    names = [first.__qualname__, second.__qualname__, third.__qualname__]
+    assert str(exc.value) == f"ambiguous handlers for GET: {names}"
 
 
 def test_required_parameter_without_source_fails_at_build() -> None:
