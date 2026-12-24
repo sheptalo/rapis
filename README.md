@@ -68,7 +68,11 @@ case-sensitive.
 async def search(
     tag: list[str], x_request_id: str, session: str | None = None
 ) -> dict:
-    return {"tags": tag, "request_id": x_request_id, "signed_in": session is not None}
+    return {
+        "tags": tag,
+        "request_id": x_request_id,
+        "signed_in": session is not None,
+    }
 ```
 
 ```bash

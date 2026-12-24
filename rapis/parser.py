@@ -129,22 +129,34 @@ def _query_values(req: Request, repeated: set[str]) -> dict[str, Any]:
 def _header_values(
     req: Request, names: list[tuple[str, str, bool]]
 ) -> dict[str, Any]:
-    headers: dict[str, list[str]] = {}
-    for key, value in req.scope.headers.items():
-        headers.setdefault(key.lower(), []).append(value)
+    headers = req.scope.headers
+    get_all = getattr(headers, "get_all", None)
+    if get_all is None:
+        grouped: dict[str, list[str]] = {}
+        for key, value in headers.items():
+            grouped.setdefault(key.lower(), []).append(value)
+        get_all = grouped.get
     return {
         name: items if repeated else items[0]
         for name, header, repeated in names
-        if (items := headers.get(header))
+        if (items := get_all(header))
     }
 
 
 def _cookie_values(req: Request) -> dict[str, str]:
+    headers = req.scope.headers
+    get_all = getattr(headers, "get_all", None)
+    values = (
+        get_all("cookie")
+        if get_all is not None
+        else [
+            value for key, value in headers.items() if key.lower() == "cookie"
+        ]
+    )
     cookies = SimpleCookie()
     try:
-        for key, value in req.scope.headers.items():
-            if key.lower() == "cookie":
-                cookies.load(value)
+        for value in values:
+            cookies.load(value)
     except CookieError as exc:
         raise HTTPError(400, "Malformed Cookie header") from exc
     return {key: morsel.value for key, morsel in cookies.items()}

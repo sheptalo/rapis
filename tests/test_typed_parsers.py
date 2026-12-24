@@ -47,6 +47,19 @@ class Headers(dict[str, str]):
         return self.pairs
 
 
+class FirstValueHeaders(Headers):
+    """Mapping-style items() exposes only one value; get_all preserves all."""
+
+    def items(self) -> list[tuple[str, str]]:
+        first: dict[str, str] = {}
+        for key, value in self.pairs:
+            first.setdefault(key.lower(), value)
+        return list(first.items())
+
+    def get_all(self, key: str) -> list[str]:
+        return [v for k, v in self.pairs if k.lower() == key.lower()]
+
+
 def call(
     app: App,
     *,
@@ -55,13 +68,14 @@ def call(
     query: str = "",
     body: bytes = b"",
     headers: list[tuple[str, str]] | None = None,
+    header_type: type[Headers] = Headers,
 ) -> tuple[int, bytes]:
     proto = Proto(body)
     scope = SimpleNamespace(
         path=path,
         method=method,
         query_string=query,
-        headers=Headers(headers or []),
+        headers=header_type(headers or []),
     )
     asyncio.run(app.__rsgi__(scope, proto))
     return proto.status, proto.payload
@@ -227,7 +241,10 @@ def test_collection_parser_respects_query_mutation() -> None:
     )
 
 
-def test_headers_cookies_query_body_and_state_compose() -> None:
+@pytest.mark.parametrize("header_type", [Headers, FirstValueHeaders])
+def test_headers_cookies_query_body_and_state_compose(
+    header_type: type[Headers],
+) -> None:
     router = Router()
 
     class Supply:
@@ -286,6 +303,7 @@ def test_headers_cookies_query_body_and_state_compose() -> None:
         query="q=1&q=2",
         body=b'{"count":3}',
         headers=headers,
+        header_type=header_type,
     )
     assert status == 200
     assert msgspec.json.decode(payload) == {
@@ -306,6 +324,7 @@ def test_headers_cookies_query_body_and_state_compose() -> None:
         query="q=2",
         body=b'{"count":3}',
         headers=headers[1:],
+        header_type=header_type,
     )
     assert status == 200
     status, _ = call(
@@ -315,6 +334,7 @@ def test_headers_cookies_query_body_and_state_compose() -> None:
         query="q=2",
         body=b'{"count":3}',
         headers=[("X-Request-ID", "0"), *headers[2:]],
+        header_type=header_type,
     )
     assert status == 400
 
