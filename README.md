@@ -23,14 +23,13 @@ pip install 'rapis[standard]'
 Save this as `main.py`:
 
 ```python
-from rapis import App, QueryParser, Router
+from rapis import App, FromQuery, Router
 
 router = Router()
-router.parser = QueryParser()
 
 
 @router.get("/items/{item_id}")
-async def get_item(item_id: int, verbose: bool = False) -> dict:
+async def get_item(item_id: int, verbose: FromQuery[bool] = False) -> dict:
     return {"id": item_id, "verbose": verbose}
 
 
