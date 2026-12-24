@@ -4,7 +4,7 @@ from typing import Annotated
 
 from msgspec import Meta, Struct
 
-from rapis import App, BodyParser, HTTPError, QueryParser, Router
+from rapis import App, FromBody, FromQuery, HTTPError, Router
 
 
 class CreateRoom(Struct, forbid_unknown_fields=True):
@@ -21,21 +21,19 @@ class Room(Struct, frozen=True, omit_defaults=True):
 
 
 router = Router(prefix="/rooms")
-router.parser = QueryParser()
 rooms: dict[int, Room] = {}
 room_ids = count(1)
 
 
 @router.post("", status=HTTPStatus.CREATED)
-@BodyParser()
-async def create_room(data: CreateRoom) -> Room:
+async def create_room(data: FromBody[CreateRoom]) -> Room:
     room = Room(next(room_ids), data.name, data.capacity, (data.host,))
     rooms[room.id] = room
     return room
 
 
 @router.get("/{room_id}")
-async def get_room(room_id: int, include_members: bool = False) -> Room:
+async def get_room(room_id: int, include_members: FromQuery[bool] = False) -> Room:
     room = rooms.get(room_id)
     if room is None:
         raise HTTPError(HTTPStatus.NOT_FOUND, "Room not found")
