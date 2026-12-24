@@ -23,14 +23,13 @@ pip install 'rapis[standard]'
 Save this as `main.py`:
 
 ```python
-from rapis import App, MsgSpecParser, Router
+from rapis import App, FromQuery, Router
 
 router = Router()
-router.parser = MsgSpecParser()
 
 
 @router.get("/items/{item_id}")
-async def get_item(item_id: int, verbose: bool = False) -> dict:
+async def get_item(item_id: int, verbose: FromQuery[bool] = False) -> dict:
     return {"id": item_id, "verbose": verbose}
 
 
@@ -52,6 +51,47 @@ curl 'http://127.0.0.1:8000/items/42?verbose=true'
 ```json
 {"id":42,"verbose":true}
 ```
+
+## Request sources
+
+Select request sources directly in handler annotations.
+Query collections such as `list[str]` receive repeated values in order.
+Header argument names replace underscores with hyphens; cookie names are
+case-sensitive.
+
+```python
+from rapis import FromCookie, FromHeader, FromQuery
+
+
+@router.get("/search")
+async def search(
+    tag: FromQuery[list[str]],
+    x_request_id: FromHeader[str],
+    session: FromCookie[str | None] = None,
+) -> dict:
+    return {
+        "tags": tag,
+        "request_id": x_request_id,
+        "signed_in": session is not None,
+    }
+```
+
+```bash
+curl 'http://127.0.0.1:8000/search?tag=a&tag=b' -H 'X-Request-ID: demo'
+```
+
+Use `FromBody[T]` for JSON, including entire `msgspec.Struct` bodies.
+Source annotations work alongside explicit parser decorators and router defaults
+for the other parameters; unmarked parameters still need an existing source or a
+Python default. Place optional and collection types inside the source annotation.
+
+For explicit decorators or router defaults, use `QueryParser`, `BodyParser`,
+`HeaderParser` or `CookieParser`. Each accepts optional `fields`.
+`MsgSpecParser` remains available but is deprecated and will be removed in 0.4.0.
+
+Parameters annotated with `Annotated[T, msgspec.Meta(...)]` keep their
+validation constraints for path, query, JSON, headers, cookies and multipart
+parsing.
 
 ## Example: game lobby
 

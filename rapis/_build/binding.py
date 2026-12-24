@@ -1,11 +1,13 @@
 """Bind handler arguments from the request, path, middleware and parsers."""
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Annotated, Any, get_args, get_origin
 
 import msgspec
 
+from rapis._annotations import _Source, strip_annotated
 from rapis.exceptions import BuildError
+from rapis.parser import _SOURCE_PARSERS
 from rapis.types import (
     PARAM,
     Middleware,
@@ -30,6 +32,7 @@ def build_binding(
     if len(path_names) != len(found):
         raise BuildError(f"{name}: path params repeated {found}")
     provided = {key for mw in inner for key in getattr(mw, "provides", ())}
+    params, parsers = _lower_sources(name, params, path_names, provided, parsers)
     rest = [pr for pr in parsers if pr.fields is None]
     if len(rest) > 1:
         raise BuildError(
@@ -49,6 +52,44 @@ def build_binding(
     return _compose(steps, parsed), used
 
 
+def _lower_sources(
+    name: str,
+    params: Sequence[Param],
+    path_names: set[str],
+    provided: set[str],
+    parsers: Sequence[Parser],
+) -> tuple[list[Param], list[Parser]]:
+    """Lower parameter-level sources to ordinary field-specific parsers."""
+    explicit = {f for pr in parsers if pr.fields for f in pr.fields}
+    groups: dict[_Source, list[str]] = {}
+    lowered = []
+    for p in params:
+        if get_origin(p.type) is Annotated:
+            tp, *metadata = get_args(p.type)
+            sources = [m for m in metadata if isinstance(m, _Source)]
+            if sources:
+                if (
+                    len(sources) != 1
+                    or tp is Request
+                    or p.name in path_names
+                    or p.name in provided
+                    or p.name in explicit
+                ):
+                    raise BuildError(
+                        f"{name}: conflicting sources for parameter {p.name!r}"
+                    )
+                groups.setdefault(sources[0], []).append(p.name)
+                extras = [m for m in metadata if not isinstance(m, _Source)]
+                if extras:
+                    tp = Annotated[tp, *extras]
+                p = Param(p.name, tp, p.default)
+        lowered.append(p)
+    return lowered, [
+        *parsers,
+        *(_SOURCE_PARSERS[source.value](fields=fields) for source, fields in groups.items()),
+    ]
+
+
 def _distribute(
     name: str,
     params: Sequence[Param],
@@ -61,7 +102,7 @@ def _distribute(
     request_names, path_params, state_names = [], [], []
     per_parser: dict[int, list[Param]] = {id(pr): [] for pr in parsers}
     for p in params:
-        if p.type is Request:
+        if strip_annotated(p.type) is Request:
             request_names.append(p.name)
         elif p.name in path_names:
             path_params.append(p)
