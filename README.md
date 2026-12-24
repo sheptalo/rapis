@@ -65,6 +65,25 @@ uv run granian examples.lobby.main:app
 
 ## Tests
 
+Test your application in process, with lifespan startup and shutdown, without
+running Granian:
+
+```python
+from rapis.testing import TestClient
+from main import app
+
+
+def test_get_item():
+    with TestClient(app) as client:
+        response = client.get("/items/42", params={"verbose": "true"})
+        assert response.status_code == 200
+        assert response.json() == {"id": 42, "verbose": True}
+```
+
+The client tests application behavior, not HTTP transport or connection handling.
+
+To run the Rapis test suite:
+
 ```bash
 uv run --locked pytest --cov --cov-report=term-missing
 ```
