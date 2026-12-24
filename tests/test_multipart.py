@@ -198,6 +198,8 @@ def test_multipart_body_limit_stops_reading_early() -> None:
     oversized = call(app, [data, b"1", b"should not be read"])
     assert oversized.status == 413
     assert oversized.chunks_read == 2
+    assert call(App(router, max_body_size=len(data) - 1), data).status == 413
+    assert call(App(router, max_body_size=None), data + b"1").status == 413
 
 
 def test_multipart_part_limit_counts_unknown_fields() -> None:

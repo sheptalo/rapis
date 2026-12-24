@@ -36,6 +36,7 @@ def compile_handler(
     inner: tuple[Middleware, ...],
     default_parser: Parser | None,
     default_serializer: Serializer | None,
+    max_body_size: int | None,
 ) -> CompiledHandler:
     func = spec.func
     name = getattr(func, "__qualname__", repr(func))
@@ -62,6 +63,12 @@ def compile_handler(
         ),
         default=None,
     )
+    if body_parsers and max_body_size is not None:
+        body_limit = (
+            max_body_size
+            if body_limit is None
+            else min(max_body_size, body_limit)
+        )
     call = _pipeline(func, bind, bool(body_parsers), render, body_limit)
     for mw in reversed(inner):
         call = functools.partial(mw, call)
@@ -108,9 +115,19 @@ def _pipeline(
 
 
 async def _read_bounded_body(req: Request, limit: int) -> bytes:
-    body = bytearray()
+    first: bytes | None = None
+    body: bytearray | None = None
     async for chunk in req.proto:
+        if body is None:
+            if first is None:
+                if len(chunk) > limit:
+                    raise HTTPError(413, "Request body too large")
+                first = chunk
+                continue
+            # Allocate an accumulator only for a multi-chunk body.
+            body = bytearray(first)
+            first = None
         if len(body) + len(chunk) > limit:
             raise HTTPError(413, "Request body too large")
         body.extend(chunk)
-    return bytes(body)
+    return bytes(body) if body is not None else (first or b"")

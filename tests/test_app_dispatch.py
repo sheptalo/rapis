@@ -2,6 +2,7 @@ import asyncio
 import gzip
 import json
 import logging
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,6 +24,10 @@ class Proto:
 
     async def __call__(self) -> bytes:
         return self.body
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self.body:
+            yield self.body
 
     def response_bytes(
         self, status: int, headers: list[tuple[str, str]], body: bytes

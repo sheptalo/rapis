@@ -38,6 +38,13 @@ class App:
     to synchronous callables that accept the exception and the request
     and return a `Response`.
 
+    Body parsers buffer up to `max_body_size` bytes (8 MiB by default).
+    Set it to `None` to remove the application cap. If a body parser
+    specifies a smaller cap, that still applies. Oversized bodies
+    return HTTP 413 before parsing. This only governs reads performed
+    by the framework: routes without a body parser do not read the
+    body automatically, and direct reads from `request.proto` bypass it.
+
     Pass an async context manager factory as `lifespan` to initialise
     resources before accepting requests and release them at graceful
     shutdown. Granian invokes it once per process worker. The factory
@@ -55,8 +62,18 @@ class App:
         exception_handlers: dict[type, ExceptionHandler[Any]] | None = None,
         *,
         lifespan: Lifespan | None = None,
+        max_body_size: int | None = 8 * 1024 * 1024,
     ) -> None:
+        if max_body_size is not None and (
+            not isinstance(max_body_size, int)
+            or isinstance(max_body_size, bool)
+            or max_body_size < 1
+        ):
+            raise ValueError(
+                "max_body_size must be a positive integer or None"
+            )
         self.router = router
+        self._max_body_size = max_body_size
         self.exception_handlers: dict[type, ExceptionHandler[Any]] = {
             HTTPError: http_error,
             msgspec.ValidationError: validation_error,
@@ -121,7 +138,7 @@ class App:
         return self._entry(scope, proto)
 
     def build(self) -> None:
-        resolve = build_dispatch(self.router)
+        resolve = build_dispatch(self.router, self._max_body_size)
         map_error = _error_mapper(self.exception_handlers)
         if self.router.outer_middlewares:
             call = _serve(resolve, map_error)
