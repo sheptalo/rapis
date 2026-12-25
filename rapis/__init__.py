@@ -10,7 +10,7 @@ from rapis.parser import (
     MsgSpecParser,
     QueryParser,
 )
-from rapis.responses import json_response
+from rapis.responses import FileResponse, StreamingResponse, json_response
 from rapis.router import Router
 from rapis.serializer import json
 from rapis.types import (
@@ -31,6 +31,7 @@ __all__ = [
     "CORSMiddleware",
     "CookieParser",
     "ExceptionHandler",
+    "FileResponse",
     "FromBody",
     "FromCookie",
     "FromHeader",
@@ -49,6 +50,7 @@ __all__ = [
     "Response",
     "Router",
     "Serializer",
+    "StreamingResponse",
     "UploadFile",
     "json",
     "json_response",

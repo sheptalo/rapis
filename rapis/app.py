@@ -11,9 +11,16 @@ import msgspec
 
 from rapis import types
 from rapis._build import Resolver, Static, build_dispatch
+from rapis._send import prepare_file, send_stream
 from rapis.exceptions import HTTPError
 from rapis.parser import _ScalarFields
-from rapis.responses import decode_error, http_error, validation_error
+from rapis.responses import (
+    FileResponse,
+    StreamingResponse,
+    decode_error,
+    http_error,
+    validation_error,
+)
 from rapis.router import Router
 from rapis.types import (
     ExceptionHandler,
@@ -241,8 +248,7 @@ def _entry_direct(
                     **(bind.parse(query, bind.fields) or bind.validate(query))
                 )
             else:
-                if req is None:
-                    req = Request(scope, proto)
+                req = req if req is not None else Request(scope, proto)
                 response = await func(**bind(req))
             if render is not None:
                 response = render(response)
@@ -250,7 +256,12 @@ def _entry_direct(
             if req is None:
                 req = Request(scope, proto, _query=query)
             response = _handle_error(exc, req, map_error)
-        proto.response_bytes(response.status, response.headers, response.body)
+        if type(response) is Response:
+            proto.response_bytes(
+                response.status, response.headers, response.body
+            )
+        else:
+            await _send_extended(scope, proto, response, req, map_error)
 
     return entry
 
@@ -262,9 +273,39 @@ def _entry_chain(call: Handler, map_error: ErrorMapper) -> Entry:
             response = await call(req)
         except Exception as exc:  # noqa: BLE001 - RSGI exception boundary
             response = _handle_error(exc, req, map_error)
-        proto.response_bytes(response.status, response.headers, response.body)
+        if type(response) is Response:
+            proto.response_bytes(
+                response.status, response.headers, response.body
+            )
+        else:
+            await _send_extended(scope, proto, response, req, map_error)
 
     return entry
+
+
+async def _send_extended(
+    scope: Scope,
+    proto: HttpProtocol,
+    response: Response,
+    req: Request | None,
+    map_error: ErrorMapper,
+) -> None:
+    if isinstance(response, FileResponse):
+        try:
+            transfer = await prepare_file(scope, response)
+        except Exception as exc:  # noqa: BLE001 - before response starts
+            req = req if req is not None else Request(scope, proto)
+            response = _handle_error(exc, req, map_error)
+        else:
+            transfer.send(proto)
+            return
+    # Do not try to send a second response if the transport has started.
+    if isinstance(response, FileResponse):
+        (await prepare_file(scope, response)).send(proto)
+    elif isinstance(response, StreamingResponse):
+        await send_stream(scope, proto, response)
+    else:
+        proto.response_bytes(response.status, response.headers, response.body)
 
 
 def _handle_error(

@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Self, cast
 from urllib.parse import unquote, urlencode
@@ -77,10 +78,22 @@ class _Scope:
     authority: str | None = None
 
 
+class _TestStream:
+    def __init__(self) -> None:
+        self.chunks: list[bytes] = []
+
+    async def send_bytes(self, data: bytes) -> None:
+        self.chunks.append(data)
+
+    async def send_str(self, data: str) -> None:
+        self.chunks.append(data.encode("utf-8"))
+
+
 class _Protocol:
     def __init__(self, chunks: Iterable[bytes]) -> None:
         self._chunks: Iterable[bytes] | None = chunks
         self.response: TestResponse | None = None
+        self._stream: _TestStream | None = None
 
     def _take_body(self) -> Iterable[bytes]:
         chunks = self._chunks
@@ -102,7 +115,8 @@ class _Protocol:
         return read()
 
     async def client_disconnect(self) -> None:
-        raise NotImplementedError("TestClient does not simulate disconnects")
+        # In-process requests remain connected until their response ends.
+        await asyncio.Event().wait()
 
     def response_empty(self, status: int, headers: Headers) -> None:
         self.response_bytes(status, headers, b"")
@@ -117,15 +131,32 @@ class _Protocol:
             self.response = TestResponse(status, HTTPHeaders(headers), body)
 
     def response_file(self, status: int, headers: Headers, file: str) -> None:
-        raise NotImplementedError("TestClient does not support file responses")
+        self.response_bytes(status, headers, Path(file).read_bytes())
 
     def response_file_range(
         self, status: int, headers: Headers, file: str, start: int, end: int
     ) -> None:
-        raise NotImplementedError("TestClient does not support file responses")
+        with Path(file).open("rb") as source:
+            source.seek(start)
+            self.response_bytes(status, headers, source.read(end - start))
 
-    def response_stream(self, status: int, headers: Headers) -> Any:
-        raise NotImplementedError("TestClient does not support streaming")
+    def response_stream(self, status: int, headers: Headers) -> _TestStream:
+        if self.response is not None:
+            raise RuntimeError("Response has already started")
+        self.response_bytes(status, headers, b"")
+        self._stream = _TestStream()
+        return self._stream
+
+    def finish(self) -> TestResponse:
+        if self.response is None:
+            raise RuntimeError("Application did not produce a response")
+        if self._stream is None:
+            return self.response
+        return TestResponse(
+            self.response.status_code,
+            self.response.headers,
+            b"".join(self._stream.chunks),
+        )
 
 
 class TestClient:
@@ -136,7 +167,8 @@ class TestClient:
     text or iterable of byte chunks), or a JSON value. Responses expose
     the application's bytes and headers, without HTTP wire processing.
     This client cannot run inside a running event loop and doesn't
-    simulate network I/O, file responses, streaming or disconnects.
+    simulate network I/O or disconnects. File and finite streaming responses
+    are collected in memory.
     """
 
     __test__ = False
@@ -218,9 +250,7 @@ class TestClient:
 
         async def run() -> TestResponse:
             await self.app.__rsgi__(scope, protocol)
-            if protocol.response is None:
-                raise RuntimeError("Application did not produce a response")
-            return protocol.response
+            return protocol.finish()
 
         return runner.run(run())
 
