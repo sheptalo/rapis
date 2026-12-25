@@ -112,7 +112,8 @@ test-command = [
 ]
 
 [tool.mypy]
-strict = "True"
+strict = true
+mypy_path = "stubs"
 
 
 [tool.coverage.run]

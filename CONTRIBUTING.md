@@ -48,8 +48,14 @@ These are the [CI checks](.github/workflows/ci.yml) for Python 3.12.
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
 uv run --no-sync ty check rapis
+uv run --no-sync mypy rapis
 uv run --no-sync pytest -q --cov --cov-report=term-missing
 ```
+
+The partial `stubs/multipart.pyi` describes the untyped `multipart` API used
+by Rapis, not the similarly named `python-multipart` package. It is only
+used for development type checking; keep it aligned with the supported
+parser versions.
 
 CI also runs the test suite on Python 3.13, 3.14 and 3.15. During development
 you can run a single test file with `uv run --no-sync pytest -q tests/test_app_dispatch.py`.
