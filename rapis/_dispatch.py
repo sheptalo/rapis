@@ -10,7 +10,11 @@ from rapis import types
 from rapis._build import Resolver, Static
 from rapis._send import prepare_file, send_stream
 from rapis.parser import _ScalarFields
-from rapis.responses import FileResponse, StreamingResponse
+from rapis.responses import (
+    FileResponse,
+    StreamingResponse,
+    internal_server_error,
+)
 from rapis.types import (
     ExceptionHandler,
     Handler,
@@ -209,4 +213,4 @@ def _handle_error(
 
 def _unhandled() -> Response:
     logger.exception("unhandled error")
-    return Response(500, [], b"Internal Server Error")
+    return internal_server_error()

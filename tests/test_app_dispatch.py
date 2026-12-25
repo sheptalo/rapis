@@ -26,7 +26,7 @@ from rapis import (
     Router,
 )
 from rapis.exceptions import HTTPError
-from rapis.responses import json_response
+from rapis.responses import internal_server_error, json_response
 from rapis.types import (
     Handler,
     HttpProtocol,
@@ -664,6 +664,21 @@ def test_failed_exception_handler_logs_the_mapping_error(
     [record] = [r for r in caplog.records if r.name == "rapis"]
     assert record.exc_info
     assert record.exc_info[0] is MappingError
+
+
+def test_internal_server_error_is_a_fresh_response(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    first = internal_server_error()
+    first.headers.append(("x-test", "first"))
+    with caplog.at_level(logging.ERROR, logger="rapis"):
+        second = internal_server_error()
+    assert (second.status, second.headers, second.body) == (
+        500,
+        [],
+        b"Internal Server Error",
+    )
+    assert not caplog.records
 
 
 def test_unhandled_error_is_500_and_logged(
