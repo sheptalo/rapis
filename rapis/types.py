@@ -65,7 +65,7 @@ class HttpProtocol(Protocol):
 
 class Scope(
     Protocol
-):  # source: https://github.com/emmett-framework/granian/blob/master/docs/spec/RSGI.md
+):  # source: https://github.com/emmett-framework/granian/blob/v2.8.10/docs/spec/RSGI.md
     """Request metadata supplied by the RSGI server.
 
     Use `request.scope` for the HTTP method, headers and raw URL data.
