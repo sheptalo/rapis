@@ -37,23 +37,21 @@ class CORSMiddleware:
         origin = headers.get("origin")
         if origin is None or not (self.any_origin or origin in self.origins):
             return await handler(request)
-        cors = [
-            (
-                "access-control-allow-origin",
-                "*" if self.any_origin else origin,
-            ),
-            ("vary", "origin"),
-        ]
+        allowed = "*" if self.any_origin else origin
         if request.scope.method == "OPTIONS" and headers.get(
             "access-control-request-method"
         ):
-            requested = headers.get("access-control-request-headers")
-            extra = (
-                [("access-control-allow-headers", requested)]
-                if requested
-                else []
-            )
-            return Response(204, cors + self.preflight + extra)
+            cors = [
+                ("access-control-allow-origin", allowed),
+                ("vary", "origin"),
+                *self.preflight,
+            ]
+            if requested := headers.get("access-control-request-headers"):
+                cors.append(("access-control-allow-headers", requested))
+            return Response(204, cors)
         response = await handler(request)
-        response.headers = response.headers + cors
+        response.headers = response.headers + [
+            ("access-control-allow-origin", allowed),
+            ("vary", "origin"),
+        ]
         return response

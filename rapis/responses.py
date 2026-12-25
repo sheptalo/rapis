@@ -18,7 +18,7 @@ def json_response(
 
 
 async def not_found(_req: Request) -> Response:
-    return json_response({"detail": "Not Found"}, 404)
+    return Response(404, [_json_header], b'{"detail":"Not Found"}')
 
 
 async def method_not_allowed(allow: str, _req: Request) -> Response:
@@ -26,12 +26,12 @@ async def method_not_allowed(allow: str, _req: Request) -> Response:
 
 
 def http_error(exc: HTTPError, _req: Request) -> Response:
-    return json_response({"detail": exc.detail}, exc.status)
+    return Response(exc.status, [_json_header], encode({"detail": exc.detail}))
 
 
 def validation_error(exc: msgspec.ValidationError, _req: Request) -> Response:
-    return json_response({"detail": str(exc)}, 400)
+    return Response(400, [_json_header], encode({"detail": str(exc)}))
 
 
 def decode_error(_exc: msgspec.DecodeError, _req: Request) -> Response:
-    return json_response({"detail": "JSON Decode Error"}, 400)
+    return Response(400, [_json_header], b'{"detail":"JSON Decode Error"}')

@@ -13,9 +13,9 @@ from typing import Any, Literal, Protocol
 import msgspec
 
 try:
-    from rapis._speedups import parse_query
+    from rapis._speedups import parse_query as parse_query
 except ImportError:
-    from rapis._query import parse_query
+    from rapis._query import parse_query as parse_query
 
 SERIALIZER_LITERAL = "__rapis_serializer__"
 PARSER_LITERAL = "__rapis_parsers__"

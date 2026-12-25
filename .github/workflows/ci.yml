@@ -35,7 +35,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13", "3.14", "3.15"]
+        python-version: ["3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]
+    env:
+      CC: gcc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,12 +46,29 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked
-      - name: Run tests
+      - name: Require native extension
+        run: uv run --no-sync python -c "from rapis._speedups import bind_fields, group_query, parse_query"
+      - name: Verify GIL remains disabled
+        if: endsWith(matrix.python-version, 't')
+        run: uv run --no-sync python -W error -c "import sys; assert not sys._is_gil_enabled(); import rapis._speedups; assert not sys._is_gil_enabled()"
+      - name: Run native tests
         if: matrix.python-version != '3.12'
         run: uv run --no-sync pytest -q
-      - name: Run tests with coverage
+      - name: Run native tests with coverage
         if: matrix.python-version == '3.12'
         run: uv run --no-sync pytest -q --cov --cov-report=term-missing
-      - name: Add coverage to job summary
+      - name: Disable native extension
+        run: |
+          uv run --no-sync python -c "from pathlib import Path; import rapis._speedups as native; Path(native.__file__).unlink()"
+          uv run --no-sync python -c "from rapis.parser import _bind_fields, _group_query; from rapis.types import parse_query; assert _bind_fields is None and _group_query is None and parse_query.__module__ == 'rapis._query'"
+      - name: Run fallback tests
+        if: matrix.python-version != '3.12'
+        run: uv run --no-sync pytest -q
+      - name: Run fallback tests with combined coverage
         if: matrix.python-version == '3.12'
-        run: uv run --no-sync coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
+        run: uv run --no-sync pytest -q --cov --cov-append --cov-report=term-missing
+      - name: Add combined coverage to job summary
+        if: matrix.python-version == '3.12'
+        run: |
+          echo "### Combined native and fallback coverage" >> "$GITHUB_STEP_SUMMARY"
+          uv run --no-sync coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"

@@ -194,12 +194,49 @@ def test_multipart_body_limit_stops_reading_early() -> None:
         return {"id": item_id, "title": title}
 
     app = App(router)
+    assert call(app, [b"", data, b""]).status == 200
     assert call(app, [data[:40], data[40:]]).status == 200
+    assert call(app, [data[:1], b"", data[1:40], data[40:]]).status == 200
     oversized = call(app, [data, b"1", b"should not be read"])
     assert oversized.status == 413
     assert oversized.chunks_read == 2
     assert call(App(router, max_body_size=len(data) - 1), data).status == 413
     assert call(App(router, max_body_size=None), data + b"1").status == 413
+
+
+@pytest.mark.parametrize("extra", [(0, 4), (4, 0)])
+def test_multiple_body_parsers_apply_smallest_limit(
+    extra: tuple[int, int],
+) -> None:
+    router = Router()
+    data = form(part("a", b"2"), part("b", b"3"))
+
+    @router.post("/{item_id}")
+    @MultipartParser(fields=("a",), max_body_size=len(data) + extra[0])
+    @MultipartParser(fields=("b",), max_body_size=len(data) + extra[1])
+    async def total(item_id: int, a: int, b: int) -> int:
+        return item_id + a + b
+
+    app = App(router)
+    assert call(app, [data]).payload == b"47"
+    too_big = call(app, [data, b"1", b"unread"])
+    assert (too_big.status, too_big.chunks_read) == (413, 2)
+
+
+def test_empty_response_still_enforces_body_limit() -> None:
+    router = Router()
+    data = form(part("title", b"012"))
+
+    @router.post("/{item_id}")
+    @MultipartParser(max_body_size=len(data))
+    async def handler(item_id: int, title: str) -> None:
+        assert (item_id, title) == (42, "012")
+
+    app = App(router)
+    assert call(app, [data]).status == 204
+    oversized = call(app, [data, b"1", b"unread"])
+    assert oversized.status == 413
+    assert oversized.chunks_read == 2
 
 
 def test_multipart_part_limit_counts_unknown_fields() -> None:

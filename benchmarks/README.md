@@ -9,7 +9,7 @@ for end-to-end HTTP performance.
 
 Bars show the best average time per request in nanoseconds (ns). Shorter is
 faster. Each chart starts at zero and uses its own scale. The query chart
-also shows rapis with its pure-Python parser.
+also shows rapis with the optional C extension disabled.
 
 ### Empty response (204)
 
@@ -26,9 +26,9 @@ config:
     xyChart: {plotColorPalette: "#3887c9"}
 ---
 xychart-beta horizontal
-    x-axis ["rapis 368 ns", "BlackSheep 1389 ns", "Litestar 7025 ns", "FastAPI 15103 ns"]
+    x-axis ["rapis 269 ns", "BlackSheep 1429 ns", "Litestar 7333 ns", "FastAPI 15632 ns"]
     y-axis 0 --> 16000
-    bar [368, 1389, 7025, 15103]
+    bar [269, 1429, 7333, 15632]
 ```
 
 ### Last of 200 dynamic routes
@@ -46,9 +46,9 @@ config:
     xyChart: {plotColorPalette: "#3887c9"}
 ---
 xychart-beta horizontal
-    x-axis ["rapis 889 ns", "BlackSheep 19624 ns", "Litestar 9874 ns", "FastAPI 75855 ns"]
+    x-axis ["rapis 569 ns", "BlackSheep 19873 ns", "Litestar 10190 ns", "FastAPI 76709 ns"]
     y-axis 0 --> 80000
-    bar [889, 19624, 9874, 75855]
+    bar [569, 19873, 10190, 76709]
 ```
 
 ### Percent-encoded query
@@ -66,9 +66,9 @@ config:
     xyChart: {plotColorPalette: "#3887c9"}
 ---
 xychart-beta horizontal
-    x-axis ["rapis 886 ns", "rapis (no C) 3991 ns", "BlackSheep 9040 ns", "Litestar 8887 ns", "FastAPI 29988 ns"]
+    x-axis ["rapis 550 ns", "rapis (no C) 3398 ns", "BlackSheep 9437 ns", "Litestar 9168 ns", "FastAPI 30945 ns"]
     y-axis 0 --> 32000
-    bar [886, 3991, 9040, 8887, 29988]
+    bar [550, 3398, 9437, 9168, 30945]
 ```
 
 ### Five middleware layers
@@ -86,9 +86,9 @@ config:
     xyChart: {plotColorPalette: "#3887c9"}
 ---
 xychart-beta horizontal
-    x-axis ["rapis 763 ns", "BlackSheep 1898 ns", "Litestar 7775 ns", "FastAPI 15577 ns"]
-    y-axis 0 --> 16000
-    bar [763, 1898, 7775, 15577]
+    x-axis ["rapis 774 ns", "BlackSheep 1898 ns", "Litestar 7994 ns", "FastAPI 16199 ns"]
+    y-axis 0 --> 17000
+    bar [774, 1898, 7994, 16199]
 ```
 
 <details>
@@ -98,31 +98,31 @@ xychart-beta horizontal
 
 | scenario                 | rapis | rapis (no C) | BlackSheep | Litestar | FastAPI |
 | ------------------------ | ----: | -----------: | ---------: | -------: | ------: |
-| empty, 204               |   368 |          372 |       1389 |     7025 |   15103 |
-| path, 1 dynamic route    |   796 |          804 |       2542 |    10007 |   18949 |
-| path, 50 dynamic routes  |   890 |          878 |       6839 |     9885 |   33188 |
-| path, 200 dynamic routes |   889 |          889 |      19624 |     9874 |   75855 |
-| query, 2 params          |   869 |          989 |       4344 |     8884 |   23626 |
-| query, 6 params          |  1051 |         1282 |      16464 |     9209 |   36084 |
-| query, %-encoded         |   886 |         3991 |       9040 |     8887 |   29988 |
-| empty + 1 middleware     |   458 |          453 |       1486 |     7512 |   15288 |
-| empty + 3 middleware     |   617 |          619 |       1710 |     7674 |   15493 |
-| empty + 5 middleware     |   763 |          764 |       1898 |     7775 |   15577 |
+| empty, 204               |   269 |          260 |       1429 |     7333 |   15632 |
+| path, 1 dynamic route    |   558 |          632 |       2615 |    10145 |   19313 |
+| path, 50 dynamic routes  |   571 |          639 |       6889 |    10148 |   33998 |
+| path, 200 dynamic routes |   569 |          633 |      19873 |    10190 |   76709 |
+| query, 2 params          |   508 |          857 |       4409 |     9096 |   24763 |
+| query, 6 params          |   674 |         1164 |      16733 |     9421 |   38230 |
+| query, %-encoded         |   550 |         3398 |       9437 |     9168 |   30945 |
+| empty + 1 middleware     |   446 |          447 |       1526 |     7816 |   15802 |
+| empty + 3 middleware     |   605 |          602 |       1736 |     7969 |   15971 |
+| empty + 5 middleware     |   774 |          771 |       1898 |     7994 |   16199 |
 
 ### Relative to rapis (lower is better)
 
 | scenario                 | rapis | rapis (no C) | BlackSheep | Litestar | FastAPI |
 | ------------------------ | ----: | -----------: | ---------: | -------: | ------: |
-| empty, 204               |  1.00 |         1.00 |       3.69 |    18.76 |   40.31 |
-| path, 1 dynamic route    |  1.00 |         1.00 |       3.15 |    12.46 |   23.58 |
-| path, 50 dynamic routes  |  1.00 |         0.99 |       7.52 |    11.06 |   36.92 |
-| path, 200 dynamic routes |  1.00 |         1.00 |      21.77 |    11.13 |   83.70 |
-| query, 2 params          |  1.00 |         1.16 |       5.00 |    10.31 |   28.18 |
-| query, 6 params          |  1.00 |         1.22 |      15.50 |     8.78 |   34.15 |
-| query, %-encoded         |  1.00 |         4.48 |      10.11 |    10.16 |   33.64 |
-| empty + 1 middleware     |  1.00 |         1.00 |       3.26 |    16.40 |   33.45 |
-| empty + 3 middleware     |  1.00 |         1.00 |       2.77 |    12.47 |   25.20 |
-| empty + 5 middleware     |  1.00 |         1.00 |       2.49 |    10.20 |   20.52 |
+| empty, 204               |  1.00 |         0.99 |       5.24 |    26.98 |   57.38 |
+| path, 1 dynamic route    |  1.00 |         1.11 |       4.61 |    18.07 |   34.09 |
+| path, 50 dynamic routes  |  1.00 |         1.11 |      11.76 |    17.47 |   57.88 |
+| path, 200 dynamic routes |  1.00 |         1.12 |      34.09 |    17.80 |  131.33 |
+| query, 2 params          |  1.00 |         1.68 |       8.56 |    17.89 |   48.92 |
+| query, 6 params          |  1.00 |         1.70 |      24.67 |    13.82 |   55.74 |
+| query, %-encoded         |  1.00 |         6.14 |      16.98 |    16.51 |   55.55 |
+| empty + 1 middleware     |  1.00 |         0.99 |       3.39 |    17.27 |   35.11 |
+| empty + 3 middleware     |  1.00 |         0.99 |       2.86 |    13.04 |   25.97 |
+| empty + 5 middleware     |  1.00 |         1.00 |       2.49 |    10.50 |   21.11 |
 
 </details>
 
@@ -149,8 +149,8 @@ through at the request level in rapis and BlackSheep and at the ASGI level
 in Litestar and FastAPI.
 
 Variants run in a shuffled order within each round. The `rapis (no C)`
-variant uses the same app with the pure-Python query parser
-(`rapis/_query.py`) instead of the C module.
+variant builds the same routes with Python argument binders and uses the
+pure-Python query parser (`rapis/_query.py`).
 
 ### In-process
 
@@ -162,10 +162,12 @@ variant uses the same app with the pure-Python query parser
 
 ## Benchmark environment
 
-Apple M4, macOS 26.7.3, Python 3.12.16, rapis 0.2.0a1, msgspec 0.23.0,
-BlackSheep 2.6.4, Litestar 2.25.0, FastAPI 0.168.1 (Starlette 1.10.0).
-The run used the defaults on 2026-12-16.
+Apple M4, macOS 26.7.3, Python 3.12.16, rapis
+[`2eb0545`](https://github.com/sheptalo/rapis/commit/2eb05456f4a733886abaff9bc13325933f2defbd)
+(package version 0.2.0), msgspec 0.23.0, BlackSheep 2.6.4, Litestar 2.25.0,
+FastAPI 0.168.3 (Starlette 1.11.2). The run used the default batch size and
+round count on 2026-12-24.
 
 ```bash
-taskpolicy -t 0 -l 0 uv run benchmarks/frameworks.py
+PYTHONHASHSEED=0 taskpolicy -t 0 -l 0 uv run --python 3.12 benchmarks/frameworks.py
 ```

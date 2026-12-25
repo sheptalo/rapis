@@ -1,18 +1,43 @@
 import asyncio
+import functools
+import gc
 import gzip
 import json
 import logging
-from collections.abc import AsyncIterator
+import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import msgspec
 import pytest
 
-from rapis import App, CORSMiddleware, GZipMiddleware, MsgSpecParser, Router
+from rapis import (
+    App,
+    BodyParser,
+    CORSMiddleware,
+    FromCookie,
+    FromHeader,
+    FromQuery,
+    GZipMiddleware,
+    MsgSpecParser,
+    QueryParser,
+    Router,
+)
 from rapis.exceptions import HTTPError
 from rapis.responses import json_response
-from rapis.types import Handler, HttpProtocol, Request, Response
+from rapis.types import (
+    Handler,
+    HttpProtocol,
+    Param,
+    Parser,
+    ParserCallable,
+    Request,
+    Response,
+    Serializer,
+    SerializerCallable,
+)
 
 
 class Proto:
@@ -43,8 +68,10 @@ def call(
     query: str = "",
     headers: dict[str, str] | None = None,
     body: bytes = b"",
+    proto: Proto | None = None,
 ) -> Proto:
-    proto = Proto(body)
+    if proto is None:
+        proto = Proto(body)
     scope = SimpleNamespace(
         method=method,
         path=path,
@@ -65,6 +92,93 @@ def test_none_return_is_204() -> None:
     assert (proto.status, proto.headers, proto.payload) == (204, [], b"")
 
 
+def test_empty_response_is_fresh_and_preserves_status() -> None:
+    router = Router()
+    seen = []
+
+    @router.get("/", status=202)
+    async def accept(*, request: Request) -> None:
+        seen.append(request.scope.method)
+
+    app = App(router)
+    first = call(app)
+    first.headers.append(("x-request", "first"))
+    second = call(app)
+    assert seen == ["GET", "GET"]
+    assert (second.status, second.headers, second.payload) == (202, [], b"")
+
+
+@pytest.mark.parametrize("layer", ["direct", "inner", "outer", "both"])
+def test_direct_request_can_read_body_and_query(layer: str) -> None:
+    router = Router()
+    if layer in ("inner", "both"):
+        router.middlewares.append(PassThrough())
+    if layer in ("outer", "both"):
+        router.outer_middlewares.append(PassThrough())
+
+    @router.post("/")
+    async def echo(request: Request) -> Response:
+        payload = await request.proto()
+        return Response(201, [("x-id", request.query["id"])], payload)
+
+    proto = call(App(router), "POST", query="id=a+b", body=b"data")
+    assert (proto.status, proto.headers, proto.payload) == (
+        201,
+        [("x-id", "a b")],
+        b"data",
+    )
+
+
+@pytest.mark.parametrize("inner", [False, True])
+def test_wrapped_request_still_uses_keywords(inner: bool) -> None:
+    router = Router()
+    if inner:
+        router.middlewares.append(PassThrough())
+
+    async def handler(request: Request) -> Response:
+        return Response(body=request.query["name"].encode())
+
+    @router.get("/")
+    @functools.wraps(handler)
+    async def wrapper(**kwargs: Request) -> Response:
+        return await handler(**kwargs)
+
+    assert call(App(router), query="name=Alice").payload == b"Alice"
+
+
+def test_custom_serializer_handles_response_and_none() -> None:
+    class Custom(Serializer):
+        def build(self, tp: Any, status: int) -> SerializerCallable:
+            def render(value: Any) -> Response:
+                assert type(value) is tp
+                return Response(status, body=b"custom")
+
+            return render
+
+    router = Router()
+    router.serializer = Custom()
+
+    @router.get("/none", status=202)
+    async def empty() -> None: ...
+
+    @router.get("/{code}", status=201)
+    async def response(code: int) -> Response:
+        return Response(code)
+
+    nested = Router()
+    nested.middlewares.append(PassThrough())
+    router.include_router(nested)
+
+    @nested.get("/request", status=203)
+    async def direct(req: Request) -> Response:
+        return Response(200, body=req.scope.method.encode())
+
+    app = App(router)
+    for path, status in [("/none", 202), ("/204", 201), ("/request", 203)]:
+        proto = call(app, path=path)
+        assert (proto.status, proto.payload) == (status, b"custom")
+
+
 def test_dict_return_is_json_200() -> None:
     router = Router()
 
@@ -76,6 +190,32 @@ def test_dict_return_is_json_200() -> None:
     assert proto.status == 200
     assert proto.headers == [("content-type", "application/json")]
     assert proto.payload == b'{"ok":"true"}'
+
+
+def test_json_result_released_before_protocol_send() -> None:
+    class Payload(dict[str, str]):
+        pass
+
+    refs: list[weakref.ReferenceType[Payload]] = []
+
+    class CheckingProto(Proto):
+        def response_bytes(
+            self, status: int, headers: list[tuple[str, str]], body: bytes
+        ) -> None:
+            gc.collect()
+            assert refs[0]() is None
+            super().response_bytes(status, headers, body)
+
+    router = Router()
+
+    @router.get("/")
+    async def handler() -> dict[str, str]:
+        result = Payload(message="ok")
+        refs.append(weakref.ref(result))
+        return result
+
+    proto = call(App(router), proto=CheckingProto())
+    assert (proto.status, proto.payload) == (200, b'{"message":"ok"}')
 
 
 def test_int_path_param_is_converted_and_checked() -> None:
@@ -174,6 +314,51 @@ def test_query_parser_binds_keyword_only_arguments_per_request() -> None:
     assert call(app, query="a=8").payload == b"9"
 
 
+def test_keyword_only_request_path_and_query_return_response() -> None:
+    router = Router()
+
+    @router.get("/{item}")
+    @MsgSpecParser()
+    async def get(*, request: Request, item: int, q: str = "all") -> Response:
+        assert request.path_params == {"item": str(item)}
+        assert "item" not in request.query
+        return Response(201, body=f"{item}/{q}".encode())
+
+    app = App(router)
+    for query, want in [
+        ("q=one&q=two+words&extra=42", b"7/two words"),
+        ("q=", b"7/"),
+        ("", b"7/all"),
+    ]:
+        proto = call(app, path="/7", query=query)
+        assert (proto.status, proto.payload) == (201, want)
+
+
+def test_combining_parsers_does_not_mutate_shared_results() -> None:
+    shared = {"a": 5}
+
+    class Fixed(Parser):
+        fields = ("a",)
+        needs_body = False
+
+        def build(self, params: list[Param]) -> ParserCallable:
+            assert [p.name for p in params] == ["a"]
+            return lambda _req: shared
+
+    router = Router()
+
+    @router.get("/")
+    @MsgSpecParser()
+    @Fixed()
+    async def add(a: int, b: int = 2) -> int:
+        return a + b
+
+    app = App(router)
+    assert call(app, query="b=4").payload == b"9"
+    assert call(app).payload == b"7"
+    assert shared == {"a": 5}
+
+
 def test_query_and_body_parsers_combine_arguments() -> None:
     router = Router()
 
@@ -185,6 +370,35 @@ def test_query_and_body_parsers_combine_arguments() -> None:
 
     proto = call(App(router), "POST", query="price=5", body=b'{"quantity":3}')
     assert (proto.status, proto.payload) == (200, b"15")
+
+
+def test_body_parser_runs_for_response_handlers() -> None:
+    router = Router()
+
+    @router.post("/")
+    @MsgSpecParser("body")
+    async def create(*, value: str) -> Response:
+        return Response(201, body=value.encode())
+
+    app = App(router)
+    proto = call(app, "POST", body=b'{"value":"ok"}')
+    assert (proto.status, proto.payload) == (201, b"ok")
+    assert call(app, "POST", body=b"{}").status == 400
+
+
+def test_body_parser_validates_before_empty_response() -> None:
+    router = Router()
+    seen = []
+
+    @router.post("/", status=202)
+    @MsgSpecParser("body")
+    async def accept(*, count: int) -> None:
+        seen.append(count)
+
+    app = App(router)
+    assert call(app, "POST", body=b'{"count":3}').status == 202
+    assert call(app, "POST", body=b"{}").status == 400
+    assert seen == [3]
 
 
 def test_query_validation_error_is_400() -> None:
@@ -241,6 +455,192 @@ def test_custom_exception_handler_matches_by_mro() -> None:
     app = App(router, exception_handlers={LookupError: lookup_error})
     proto = call(app)
     assert (proto.status, proto.payload) == (422, b'{"detail":"custom"}')
+    app.exception_handlers[LookupError] = lambda _exc, _req: Response(409)
+    assert call(app).status == 422
+    app.build()
+    assert call(app).status == 409
+
+
+def test_exception_cache_respects_a_changed_mro() -> None:
+    class FirstError(Exception): ...
+
+    class SecondError(Exception): ...
+
+    class AdapterError(FirstError): ...
+
+    router = Router()
+
+    @router.get("/")
+    async def handler() -> None:
+        raise AdapterError
+
+    app = App(
+        router,
+        exception_handlers={
+            FirstError: lambda _exc, _req: Response(409),
+            SecondError: lambda _exc, _req: Response(422),
+        },
+    )
+    assert call(app).status == 409
+    AdapterError.__bases__ = (SecondError,)
+    assert call(app).status == 422
+
+
+def test_serializer_setup_precedes_body_limit_selection() -> None:
+    class Deferred(BodyParser):
+        max_body_size: int | None = None
+
+    parser = Deferred()
+
+    class Configure(Serializer):
+        def build(self, tp: Any, status: int) -> SerializerCallable:
+            assert tp is int
+            parser.max_body_size = 3
+            return lambda value: Response(status, body=str(value).encode())
+
+    router = Router()
+
+    @router.post("/")
+    @Configure()
+    @parser
+    async def handler(a: int) -> int:
+        return a
+
+    assert call(App(router), "POST", body=b'{"a":42}').status == 413
+
+
+@pytest.mark.parametrize("outer", [False, True])
+def test_custom_callbacks_keep_coroutine_error_boundary(
+    outer: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class First(Serializer):
+        def build(self, tp: Any, status: int) -> SerializerCallable:
+            assert tp == list[Response] and status == 200
+            return lambda values: next(iter(values))
+
+    class Exhausted(Parser):
+        fields = None
+        needs_body = False
+
+        def build(self, params: list[Param]) -> ParserCallable:
+            assert [p.name for p in params] == ["value"]
+            return lambda _req: next(iter(()))
+
+    router = Router()
+    if outer:
+        router.outer_middlewares.append(PassThrough())
+
+    @router.get("/render")
+    @First()
+    async def render() -> list[Response]:
+        return []
+
+    @router.get("/parse")
+    @Exhausted()
+    async def parse(value: int) -> int:
+        return value
+
+    overridden = QueryParser()
+    monkeypatch.setattr(overridden, "build", Exhausted().build)
+
+    @router.get("/override")
+    @overridden
+    async def override(value: int) -> int:
+        return value
+
+    _check_exhausted(router, "/render", "/parse", "/override")
+
+
+@pytest.mark.parametrize("outer", [False, True])
+def test_default_factories_keep_coroutine_error_boundary(outer: bool) -> None:
+    router = Router()
+    if outer:
+        router.outer_middlewares.append(PassThrough())
+
+    def exhausted() -> str:
+        return next(iter(()))
+
+    default = msgspec.field(default_factory=exhausted)
+
+    @router.get("/query")
+    async def query(q: FromQuery[str] = default) -> str:
+        return q
+
+    @router.get("/cookie")
+    async def cookie(q: FromCookie[str] = default) -> str:
+        return q
+
+    @router.get("/header")
+    async def header(q: FromHeader[str] = default) -> str:
+        return q
+
+    _check_exhausted(router, "/query", "/cookie", "/header")
+
+
+def _check_exhausted(router: Router, *paths: str) -> None:
+    def handle(exc: RuntimeError, _req: Request) -> Response:
+        assert isinstance(exc.__cause__, StopIteration)
+        return Response(422)
+
+    app = App(
+        router,
+        exception_handlers={
+            RuntimeError: handle,
+            StopIteration: lambda _exc, _req: Response(409),
+        },
+    )
+    for path in paths:
+        assert call(app, path=path).status == 422
+
+
+def test_error_mapping_has_request_and_releases_temporary_types() -> None:
+    router = Router()
+    seen: list[weakref.ReferenceType[type[LookupError]]] = []
+
+    @router.get("/")
+    async def handler() -> None:
+        class TemporaryError(LookupError):
+            pass
+
+        seen.append(weakref.ref(TemporaryError))
+        raise TemporaryError
+
+    def handle(_exc: LookupError, req: Request) -> Response:
+        return Response(409, body=req.query["name"].encode())
+
+    app = App(router, exception_handlers={LookupError: handle})
+    proto = call(app, query="name=conflict")
+    assert (proto.status, proto.payload) == (409, b"conflict")
+    gc.collect()
+    assert seen[0]() is None
+
+
+def test_failed_exception_handler_logs_the_mapping_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    router = Router()
+
+    class MappingError(ValueError):
+        def __bool__(self) -> bool:
+            return False
+
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__traceback__":
+                raise ValueError("unavailable")
+            return super().__getattribute__(name)
+
+    @router.get("/")
+    async def handler() -> None:
+        raise LookupError
+
+    def broken(_exc: LookupError, _req: Request) -> Response:
+        raise MappingError("error while rendering")
+
+    proto = call(App(router, exception_handlers={LookupError: broken}))
+    assert (proto.status, proto.payload) == (500, b"Internal Server Error")
+    [record] = [r for r in caplog.records if r.name == "rapis"]
+    assert record.exc_info
+    assert record.exc_info[0] is MappingError
 
 
 def test_unhandled_error_is_500_and_logged(
@@ -470,6 +870,26 @@ def test_nested_routes_inherit_parser_and_middleware() -> None:
     }
 
 
+def test_state_binding_only_exposes_declared_arguments() -> None:
+    class ProvideState:
+        provides = ("a", "b", "extra")
+
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            request.state.update(a=1, b=2, extra=3)
+            return await handler(request)
+
+    router = Router()
+    router.middlewares.append(ProvideState())
+
+    @router.get("/")
+    async def total(*, a: int, b: int, bonus: int = 4) -> int:
+        return a + b + bonus
+
+    assert call(App(router)).payload == b"7"
+
+
 @pytest.mark.parametrize(
     ("body", "want"),
     [(b"", {"quantity": 3}), (b'{"quantity":7}', {"quantity": 7})],
@@ -523,6 +943,7 @@ def test_cors_preflight_echoes_headers_and_respects_origin() -> None:
         "access-control-request-headers": "content-type",
     }
 
+    assert call(app, "POST", headers=headers).status == 404
     proto = call(app, "OPTIONS", headers=headers)
     assert proto.status == 204
     assert proto.payload == b""
@@ -615,6 +1036,11 @@ def test_gzip_middleware_compresses_serialized_json() -> None:
     ("accept_encoding", "compressed"),
     [
         ("gzip;q=0, *;q=1", False),
+        ("*;q=0", False),
+        ("*;q=1", True),
+        ("*;q=1, gzip;q=0", False),
+        ("gzip;q=0, gzip;q=0.2", True),
+        ("gzip, gzip;q=0", True),
         ("br", False),
         ("xgzip", False),
         ("gzip;q=2", False),
@@ -737,6 +1163,22 @@ def test_gzip_rejects_invalid_configuration(
         GZipMiddleware(minimum_size, compresslevel)
 
 
+@pytest.mark.parametrize("level", [0, 9])
+def test_gzip_preserves_weak_etag_and_matches_level_limits(level: int) -> None:
+    router = Router()
+    router.middlewares.append(GZipMiddleware(0, level))
+
+    @router.get("/")
+    async def handler() -> Response:
+        return Response(
+            200, [("etag", 'W/"v1"'), ("cache-control", "public")], b"abc"
+        )
+
+    proto = call(App(router), headers={"accept-encoding": "gzip"})
+    assert dict(proto.headers)["etag"] == 'W/"v1"'
+    assert proto.payload == gzip.compress(b"abc", level, mtime=0)
+
+
 def test_gzip_reads_repeated_accept_encoding_fields() -> None:
     class RequestHeaders(dict[str, str]):
         def get_all(self, name: str) -> list[str]:
@@ -754,3 +1196,66 @@ def test_gzip_reads_repeated_accept_encoding_fields() -> None:
         App(router), headers=RequestHeaders({"accept-encoding": "br"})
     )
     assert gzip.decompress(proto.payload) == b"data"
+
+
+def test_path_binding_preserves_kwargs_order_and_request_state() -> None:
+    router = Router()
+    seen: list[tuple[str, ...]] = []
+    after: list[dict[str, str]] = []
+
+    class Observe:
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            response = await handler(request)
+            after.append(request.path_params.copy())
+            return response
+
+    router.outer_middlewares.append(Observe())
+
+    def observe(
+        func: Callable[..., Awaitable[Response]],
+    ) -> Callable[..., Awaitable[Response]]:
+        @functools.wraps(func)
+        async def wrapped(**kwargs: str) -> Response:
+            seen.append(tuple(kwargs))
+            kwargs["x"] = "changed"
+            return await func(**kwargs)
+
+        return wrapped
+
+    @router.get("/same/{x}/{y}")
+    @observe
+    async def same(*, x: str, y: str) -> Response:
+        return Response(body=f"{x}/{y}".encode())
+
+    @router.get("/reverse/{x}/{y}")
+    @observe
+    async def reverse(*, y: str, x: str) -> Response:
+        return Response(body=f"{x}/{y}".encode())
+
+    app = App(router)
+    assert call(app, path="/same/a/b").payload == b"changed/b"
+    assert call(app, path="/reverse/a/b").payload == b"changed/b"
+    assert seen == [("x", "y"), ("y", "x")]
+    assert after == [{"x": "a", "y": "b"}] * 2
+
+
+def test_path_binding_filters_inner_middleware_changes() -> None:
+    router = Router()
+
+    class Mutate:
+        async def __call__(
+            self, handler: Handler, request: Request
+        ) -> Response:
+            request.path_params["x"] = "changed"
+            request.path_params["extra"] = "not a handler argument"
+            return await handler(request)
+
+    router.middlewares.append(Mutate())
+
+    @router.get("/{x}")
+    async def item(x: str) -> Response:
+        return Response(body=x.encode())
+
+    assert call(App(router), path="/original").payload == b"changed"

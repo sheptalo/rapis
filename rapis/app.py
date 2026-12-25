@@ -5,11 +5,14 @@ from asyncio import AbstractEventLoop
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import msgspec
 
-from rapis._build import build_dispatch
+from rapis import types
+from rapis._build import Resolver, Static, build_dispatch
 from rapis.exceptions import HTTPError
+from rapis.parser import _ScalarFields
 from rapis.responses import decode_error, http_error, validation_error
 from rapis.router import Router
 from rapis.types import (
@@ -138,15 +141,15 @@ class App:
         return self._entry(scope, proto)
 
     def build(self) -> None:
-        resolve = build_dispatch(self.router, self._max_body_size)
+        static, resolve = build_dispatch(self.router, self._max_body_size)
         map_error = _error_mapper(self.exception_handlers)
         if self.router.outer_middlewares:
-            call = _serve(resolve, map_error)
+            call = _serve(static, resolve, map_error)
             for mw in reversed(self.router.outer_middlewares):
                 call = functools.partial(mw, call)
             self._entry = _entry_chain(call, map_error)
         else:
-            self._entry = _entry_direct(resolve, map_error)
+            self._entry = _entry_direct(static, resolve, map_error)
 
     async def _build_and_handle(self, scope: Any, proto: Any) -> None:
         self.build()
@@ -156,23 +159,50 @@ class App:
 def _error_mapper(
     handlers: dict[type, ExceptionHandler[Any]],
 ) -> ErrorMapper:
-    @functools.cache
-    def lookup(mro: tuple[type, ...]) -> ExceptionHandler[Any] | None:
-        return next((handlers[k] for k in mro if k in handlers), None)
+    # Keep the first match until the next build without retaining every
+    # temporary exception class raised during the worker's lifetime.
+    cache: WeakKeyDictionary[
+        type, tuple[tuple[type, ...], ExceptionHandler[Any] | None]
+    ] = WeakKeyDictionary()
 
     def map_error(exc: Exception, req: Request) -> Response | None:
-        handler = lookup(type(exc).__mro__)
+        cls = type(exc)
+        # The MRO can change at runtime. Storing the class itself in the
+        # value would keep the weak key alive.
+        mro = cls.__mro__
+        bases = mro[1:]
+        cached = cache.get(cls)
+        if cached is not None and cached[0] == bases:
+            handler = cached[1]
+        else:
+            handler = next((handlers[k] for k in mro if k in handlers), None)
+            cache[cls] = bases, handler
         return None if handler is None else handler(exc, req)
 
     return map_error
 
 
 def _serve(
-    resolve: Callable[[Request], Handler], map_error: ErrorMapper
+    static: Static, resolve: Resolver, map_error: ErrorMapper
 ) -> Handler:
     async def serve(req: Request) -> Response:
         try:
-            return await resolve(req)(req)
+            path = req.scope.path
+            table = static.get(path)
+            if table is not None:
+                func, render, bind = table.get(req.scope.method) or table["*"]
+            else:
+                func, render, bind = resolve(req, path)
+            # Granian decodes a fresh string. Release it before suspending.
+            del path
+            if bind is True:
+                value = await func(req)
+            elif bind is None:
+                value = await func()
+            else:
+                value = await func(**bind(req))
+            result: Response = value if render is None else render(value)
+            return result
         except Exception as exc:
             response = map_error(exc, req)
             if response is None:
@@ -183,21 +213,43 @@ def _serve(
 
 
 def _entry_direct(
-    resolve: Callable[[Request], Handler], map_error: ErrorMapper
+    static: Static, resolve: Resolver, map_error: ErrorMapper
 ) -> Entry:
     async def entry(scope: Scope, proto: HttpProtocol) -> None:
-        req = Request(scope, proto)
+        req = query = None
         try:
-            response: Response | None
-            try:
-                response = await resolve(req)(req)
-            except Exception as exc:
-                response = map_error(exc, req)
-                if response is None:
-                    raise
-        except Exception:
-            logger.exception("unhandled error")
-            response = Response(500, [], b"Internal Server Error")
+            path = scope.path
+            if static and (table := static.get(path)) is not None:
+                func, render, bind = table.get(scope.method) or table["*"]
+            else:
+                req = Request(scope, proto)
+                func, render, bind = resolve(req, path)
+            del path
+            if bind is None:
+                response = await func()
+            elif bind is True:
+                req = req if req is not None else Request(scope, proto)
+                response = await func(req)
+            elif req is None and type(bind) is _ScalarFields:
+                # Only a failed query-only request needs a Request object.
+                qs = scope.query_string
+                query = types.parse_query(qs) if qs else {}
+                del qs
+                # Every native plan has at least one field. An empty
+                # result therefore always needs full validation.
+                response = await func(
+                    **(bind.parse(query, bind.fields) or bind.validate(query))
+                )
+            else:
+                if req is None:
+                    req = Request(scope, proto)
+                response = await func(**bind(req))
+            if render is not None:
+                response = render(response)
+        except Exception as exc:  # noqa: BLE001 - RSGI exception boundary
+            if req is None:
+                req = Request(scope, proto, _query=query)
+            response = _handle_error(exc, req, map_error)
         proto.response_bytes(response.status, response.headers, response.body)
 
     return entry
@@ -207,16 +259,26 @@ def _entry_chain(call: Handler, map_error: ErrorMapper) -> Entry:
     async def entry(scope: Scope, proto: HttpProtocol) -> None:
         req = Request(scope, proto)
         try:
-            response: Response | None
-            try:
-                response = await call(req)
-            except Exception as exc:
-                response = map_error(exc, req)
-                if response is None:
-                    raise
-        except Exception:
-            logger.exception("unhandled error")
-            response = Response(500, [], b"Internal Server Error")
+            response = await call(req)
+        except Exception as exc:  # noqa: BLE001 - RSGI exception boundary
+            response = _handle_error(exc, req, map_error)
         proto.response_bytes(response.status, response.headers, response.body)
 
     return entry
+
+
+def _handle_error(
+    exc: Exception, req: Request, map_error: ErrorMapper
+) -> Response:
+    try:
+        response = map_error(exc, req)
+        if response is not None:
+            return response
+    except Exception:  # noqa: BLE001 - report the mapping failure
+        return _unhandled()
+    return _unhandled()
+
+
+def _unhandled() -> Response:
+    logger.exception("unhandled error")
+    return Response(500, [], b"Internal Server Error")

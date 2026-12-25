@@ -1,5 +1,5 @@
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from http.cookies import CookieError, SimpleCookie
 from types import UnionType
 from typing import Any, Union, get_args, get_origin
@@ -11,6 +11,23 @@ from rapis._annotations import strip_annotated
 from rapis.exceptions import HTTPError
 from rapis.types import Param, Parser, ParserCallable, Request
 
+type _Arguments = dict[str, Any]
+type _Field = tuple[str, Any] | tuple[str, Any, Any]
+type _Binder = Callable[
+    [dict[str, str], tuple[_Field, ...]], _Arguments | None
+]
+_bind_fields: _Binder | None
+_group_query: Callable[[str, set[str]], dict[str, list[str]] | None] | None
+
+try:
+    from rapis._speedups import bind_fields, group_query
+except ImportError:
+    _bind_fields = None
+    _group_query = None
+else:
+    _bind_fields = bind_fields
+    _group_query = group_query
+
 
 def _is_collection(tp: Any) -> bool:
     tp = strip_annotated(tp)
@@ -21,15 +38,15 @@ def _is_collection(tp: Any) -> bool:
     return (origin or tp) in (list, tuple, set, frozenset, Sequence)
 
 
+def _fields(params: list[Param]) -> list[_Field]:
+    return [
+        (p.name, p.type) if p.required else (p.name, p.type, p.default)
+        for p in params
+    ]
+
+
 def _model(params: list[Param]) -> type[msgspec.Struct]:
-    return msgspec.defstruct(
-        "Params",
-        [
-            (p.name, p.type) if p.required else (p.name, p.type, p.default)
-            for p in params
-        ],
-        kw_only=True,
-    )
+    return msgspec.defstruct("Params", _fields(params), kw_only=True)
 
 
 class QueryParser(Parser):
@@ -47,11 +64,11 @@ class QueryParser(Parser):
         self.fields = fields
 
     def build(self, params: list[Param]) -> ParserCallable:
-        model = _model(params)
-        convert, asdict = msgspec.convert, msgspec.structs.asdict
         repeated = {p.name for p in params if _is_collection(p.type)}
         if not repeated:
-            return lambda req: asdict(convert(req.query, model, strict=False))
+            return bind_params(_fields(params), query=True)
+        model = _model(params)
+        convert, asdict = msgspec.convert, msgspec.structs.asdict
         return lambda req: asdict(
             convert(_query_values(req, repeated), model, strict=False)
         )
@@ -169,14 +186,29 @@ class MsgSpecParser(Parser):
         return _SOURCE_PARSERS[self.source](fields=self.fields).build(params)
 
 
+def _query_groups(qs: str, names: set[str]) -> dict[str, list[str]]:
+    if _group_query is not None:
+        groups = _group_query(qs, names)
+        if groups is not None:
+            return groups
+    out: dict[str, list[str]] = {}
+    if type(qs) is not str or "%" in qs or "+" in qs:
+        for key, value in parse_qsl(qs, keep_blank_values=True):
+            if key in names:
+                out.setdefault(key, []).append(value)
+    else:
+        for pair in qs.split("&"):
+            if pair:
+                key, _, value = pair.partition("=")
+                if key in names:
+                    out.setdefault(key, []).append(value)
+    return out
+
+
 def _query_values(req: Request, repeated: set[str]) -> dict[str, Any]:
     values: dict[str, Any] = req.query.copy()
-    groups: dict[str, list[str]] = {}
-    for key, value in parse_qsl(
-        req.scope.query_string, keep_blank_values=True
-    ):
-        if key in repeated:
-            groups.setdefault(key, []).append(value)
+    raw = req.scope.query_string
+    groups = _query_groups(raw, repeated)
 
     for name in repeated:
         if name in values:
@@ -218,6 +250,8 @@ def _cookie_values(req: Request) -> dict[str, str]:
             value for key, value in headers.items() if key.lower() == "cookie"
         ]
     )
+    if type(values) is list and not values:
+        return {}
     cookies = SimpleCookie()
     try:
         for value in values:
@@ -225,3 +259,97 @@ def _cookie_values(req: Request) -> dict[str, str]:
     except CookieError as exc:
         raise HTTPError(400, "Malformed Cookie header") from exc
     return {key: morsel.value for key, morsel in cookies.items()}
+
+
+def _simple_fields(fields: list[_Field]) -> bool:
+    for field in fields:
+        name = field[0]
+        # A dunder field may affect model construction or msgspec hooks.
+        if type(name) is not str or (
+            name.startswith("__") and name.endswith("__")
+        ):
+            return False
+        if field[1] is not int and field[1] is not str:
+            return False
+        if len(field) == 3 and type(field[2]) is not field[1]:
+            return False
+    return True
+
+
+class _ScalarFields(msgspec.Struct, frozen=True):
+    """Keep the native field layout and its validating fallback together."""
+
+    parse: _Binder
+    model: type[msgspec.Struct]
+    query: bool
+    fields: tuple[_Field, ...]
+
+    def __call__(self, req: Request) -> _Arguments:
+        values = req.query if self.query else req.path_params
+        result = self.parse(values, self.fields)
+        return self.validate(values) if result is None else result
+
+    def validate(self, values: dict[str, str]) -> _Arguments:
+        return msgspec.structs.asdict(
+            msgspec.convert(values, self.model, strict=False)
+        )
+
+
+def bind_params(fields: list[_Field], *, query: bool) -> ParserCallable:
+    title = "Params" if query else "PathParams"
+    model = msgspec.defstruct(title, fields, kw_only=True)
+
+    convert, asdict = msgspec.convert, msgspec.structs.asdict
+    simple = _simple_fields(fields)
+    if fields and simple and _bind_fields is not None:
+        plan = _ScalarFields(_bind_fields, model, query, tuple(fields))
+        return plan if query else plan.__call__
+
+    if simple and len(fields) == 1:
+        name, tp = fields[0][:2]
+        if tp is int:
+            return _bind_int(name, model, query=query)
+        if query and tp is str:
+
+            def text(req: Request) -> _Arguments:
+                query_values = req.query
+                if (
+                    type(query_values) is dict
+                    and len(query_values) == 1
+                    and type(next(iter(query_values))) is str
+                ):
+                    raw = query_values.get(name)
+                    if type(raw) is str:
+                        return {name: raw}
+                return asdict(convert(query_values, model, strict=False))
+
+            return text
+
+    if query:
+        return lambda req: asdict(convert(req.query, model, strict=False))
+    return lambda req: asdict(convert(req.path_params, model, strict=False))
+
+
+def _bind_int(
+    name: str, model: type[msgspec.Struct], *, query: bool
+) -> ParserCallable:
+    convert, asdict = msgspec.convert, msgspec.structs.asdict
+
+    def bind(req: Request) -> _Arguments:
+        values = req.query if query else req.path_params
+        # Only shortcut ordinary unsigned decimals that fit in 64 bits.
+        # Let msgspec handle signs, leading zeros, defaults and range errors.
+        if (
+            type(values) is dict
+            and len(values) == 1
+            and type(next(iter(values))) is str
+            and type(raw := values.get(name)) is str
+            and len(raw) <= 19
+            and raw.isascii()
+            and raw.isdecimal()
+            and (raw[0] != "0" or raw == "0")
+        ):
+            return {name: int(raw)}
+        return asdict(convert(values, model, strict=False))
+
+    return bind
