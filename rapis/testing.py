@@ -265,7 +265,7 @@ def _prepare_body(
     if isinstance(content, bytes):
         if "content-length" not in names and "transfer-encoding" not in names:
             pairs.append(("content-length", str(len(content))))
-        chunks = (content,)
+        chunks: Iterable[bytes] = (content,)
     else:
         chunks = () if content is None else content
 
