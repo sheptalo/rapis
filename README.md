@@ -6,11 +6,12 @@
 ![PyPI - Downloads](https://img.shields.io/pypi/dm/rapis)
 [![HttpArena HTTP/1.1 Python Experimental](https://img.shields.io/endpoint?url=https://http-arena.com/badge/rapis/h1-python-with-tuned.json&label=HttpArena%20H%2F1.1%20Python%20Experimental)](https://http-arena.com/#type=experimental&tuned=1&lang=Python)
 
-Rapis is a small async HTTP framework for [RSGI](https://github.com/emmett-framework/granian/blob/master/docs/spec/RSGI.md).
-It runs on Granian, uses [msgspec](https://msgspec.dev/) for JSON validation
+Rapis is a small async HTTP framework for [RSGI 1.6](https://github.com/emmett-framework/granian/blob/v2.8.10/docs/spec/RSGI.md).
+It runs on Granian 2.x and uses [msgspec](https://msgspec.dev/) for JSON validation
 and serialization.
 
 Rapis is in alpha: APIs may change between releases.
+Granian 3.x (RSGI 2.0) is not supported yet.
 
 ## Quick start
 
