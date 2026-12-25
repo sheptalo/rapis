@@ -10,7 +10,7 @@ Rapis is a small async HTTP framework for [RSGI 1.6](https://github.com/emmett-f
 It runs on Granian 2.x and uses [msgspec](https://msgspec.dev/) for JSON validation
 and serialization.
 
-Rapis is in alpha: APIs may change between releases.
+Rapis is in beta: APIs may still change between releases.
 Granian 3.x (RSGI 2.0) is not supported yet.
 
 ## Quick start
@@ -94,6 +94,40 @@ Parameters annotated with `Annotated[T, msgspec.Meta(...)]` keep their
 validation constraints for path, query, JSON, headers, cookies and multipart
 parsing.
 
+## File and streaming responses
+
+Return a response object rather than writing to the RSGI protocol yourself:
+
+```python
+from rapis import FileResponse, StreamingResponse
+
+
+@router.route("/download", methods=("GET", "HEAD"))
+async def download() -> FileResponse:
+    return FileResponse(path="report.pdf", filename="report.pdf")
+
+
+@router.get("/events")
+async def events() -> StreamingResponse:
+    async def chunks():
+        yield "data: hello\n\n"
+
+    return StreamingResponse(stream=chunks(), media_type="text/event-stream")
+```
+
+Files are sent by the server, not loaded into Python memory. A single
+`Range: bytes=...` on GET supports closed, open-ended and suffix ranges
+(206 or 416); multiple ranges are ignored. `If-Range` requires a matching
+explicit strong ETag; otherwise the whole file is sent. HEAD sends headers
+only. Only pass trusted file paths and keep files available until sent.
+
+For streaming, Rapis awaits each server write, watches for disconnects and
+closes the async iterator if it provides `aclose()`. Actual network
+backpressure is server-dependent: Granian 2.x uses an unbounded RSGI
+stream buffer, so avoid fast producers of unbounded data. Stream resources
+must be opened within the iterator because handler middleware has already
+returned when streaming begins. GZipMiddleware skips file and stream bodies.
+
 ## Example: game lobby
 
 The [lobby example](https://github.com/sheptalo/rapis/tree/main/examples/lobby) shows typed JSON bodies, validation errors,
@@ -122,6 +156,7 @@ def test_get_item():
 ```
 
 The client tests application behavior, not HTTP transport or connection handling.
+File and finite streaming responses are collected in memory.
 
 To run the Rapis test suite:
 

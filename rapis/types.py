@@ -34,6 +34,13 @@ type Matcher = tuple[
 PARAM = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+class HttpStream(Protocol):
+    """RSGI stream transport; await each write before producing more."""
+
+    def send_bytes(self, data: bytes) -> Awaitable[None]: ...
+    def send_str(self, data: str) -> Awaitable[None]: ...
+
+
 class HttpProtocol(Protocol):
     """The RSGI server interface for an HTTP exchange.
 
@@ -60,7 +67,7 @@ class HttpProtocol(Protocol):
     def response_file_range(
         self, status: int, headers: Headers, file: str, start: int, end: int
     ) -> None: ...
-    def response_stream(self, status: int, headers: Headers) -> Any: ...
+    def response_stream(self, status: int, headers: Headers) -> HttpStream: ...
 
 
 class Scope(

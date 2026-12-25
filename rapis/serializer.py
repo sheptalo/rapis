@@ -1,6 +1,7 @@
 import inspect
 from functools import lru_cache
-from typing import Any
+from types import UnionType
+from typing import Any, Union, get_args, get_origin
 
 from rapis.responses import _json_header, encode
 from rapis.responses import json_response as json_response
@@ -34,13 +35,18 @@ def _renderer(status: int, passthrough: bool) -> SerializerCallable:
 _cached_renderer = lru_cache(maxsize=32)(_renderer)
 
 
+def _response_type(tp: Any) -> bool:
+    return isinstance(tp, type) and issubclass(tp, Response)
+
+
 class JsonSerializer(Serializer):
     """Render handler results as JSON using the route's status.
 
     A handler annotated with `-> Response` supplies its own status,
     headers and body. A `None` annotation produces an empty response
     (204 if the configured status is 200). For an unannotated handler
-    or one annotated with `Any`, a returned `Response` is passed through;
+    or one annotated with `Any` or a union containing a response type, a
+    returned `Response` is passed through;
     other values are encoded as JSON.
 
     Rapis uses the `json` instance by default. It can also be used as
@@ -53,10 +59,18 @@ class JsonSerializer(Serializer):
             if type(code) is int and code == 204:
                 return _no_content
             return lambda _value: Response(code)
-        if isinstance(tp, type) and issubclass(tp, Response):
+        if _response_type(tp):
             return _identity
+        members = get_args(tp) if get_origin(tp) in (Union, UnionType) else ()
+        if members and all(_response_type(member) for member in members):
+            return _identity
+        passthrough = (
+            tp is Any
+            or tp is inspect.Parameter.empty
+            or any(_response_type(member) for member in members)
+        )
         render = _cached_renderer if type(status) is int else _renderer
-        return render(status, tp is Any or tp is inspect.Parameter.empty)
+        return render(status, passthrough)
 
 
 json = JsonSerializer()
