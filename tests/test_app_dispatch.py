@@ -92,6 +92,29 @@ def test_none_return_is_204() -> None:
     assert (proto.status, proto.headers, proto.payload) == (204, [], b"")
 
 
+def test_rebuild_uses_current_outer_middleware() -> None:
+    router = Router()
+
+    @router.get("/")
+    async def handler() -> None: ...
+
+    async def middleware(next_handler: Handler, request: Request) -> Response:
+        result = await next_handler(request)
+        result.headers.append(("x-outer", "yes"))
+        return result
+
+    app = App(router)
+    assert call(app).headers == []  # Lazy initial build.
+
+    router.outer_middlewares.append(middleware)
+    app.build()
+    assert call(app).headers == [("x-outer", "yes")]
+
+    router.outer_middlewares.clear()
+    app.build()
+    assert call(app).headers == []
+
+
 def test_empty_response_is_fresh_and_preserves_status() -> None:
     router = Router()
     seen = []

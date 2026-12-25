@@ -157,6 +157,47 @@ def test_file_preparation_uses_exception_handler(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("outer", [False, True])
+@pytest.mark.parametrize("replacement", ["file", "stream"])
+def test_file_preparation_error_can_render_extended_response(
+    tmp_path: Path, outer: bool, replacement: str
+) -> None:
+    fallback = tmp_path / "fallback.txt"
+    fallback.write_bytes(b"not found")
+    router = Router()
+
+    async def passthrough(handler: Handler, request: Request) -> Response:
+        return await handler(request)
+
+    if outer:
+        router.outer_middlewares.append(passthrough)
+
+    @router.get("/{name}")
+    async def handler(name: str) -> FileResponse:
+        return FileResponse(path=tmp_path / name)
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"not found"
+
+    def error(exc: HTTPError, req: Request) -> Response:
+        assert req.path_params["name"] == "missing"
+        headers = [("x-error", "yes")]
+        if replacement == "file":
+            return FileResponse(
+                path=fallback, status=exc.status, headers=headers
+            )
+        return StreamingResponse(
+            stream=chunks(), status=exc.status, headers=headers
+        )
+
+    with TestClient(
+        App(router, exception_handlers={HTTPError: error})
+    ) as client:
+        response = client.get("/missing")
+    assert (response.status_code, response.content) == (404, b"not found")
+    assert response.headers["x-error"] == "yes"
+
+
+@pytest.mark.parametrize("outer", [False, True])
 def test_stream_with_middleware_and_head(outer: bool) -> None:
     router = Router()
     seen: list[str] = []
