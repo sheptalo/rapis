@@ -1,6 +1,5 @@
 import warnings
 from collections.abc import Callable, Sequence
-from http.cookies import CookieError, SimpleCookie
 from types import UnionType
 from typing import Any, Union, get_args, get_origin
 from urllib.parse import parse_qsl
@@ -8,7 +7,6 @@ from urllib.parse import parse_qsl
 import msgspec
 
 from rapis._annotations import strip_annotated
-from rapis.exceptions import HTTPError
 from rapis.types import Param, Parser, ParserCallable, Request
 
 type _Arguments = dict[str, Any]
@@ -146,9 +144,7 @@ class CookieParser(Parser):
     def build(self, params: list[Param]) -> ParserCallable:
         model = _model(params)
         convert, asdict = msgspec.convert, msgspec.structs.asdict
-        return lambda req: asdict(
-            convert(_cookie_values(req), model, strict=False)
-        )
+        return lambda req: asdict(convert(req.cookies, model, strict=False))
 
 
 _SOURCE_PARSERS = {
@@ -238,27 +234,6 @@ def _header_values(
         for name, header, repeated in names
         if (items := get_all(header))
     }
-
-
-def _cookie_values(req: Request) -> dict[str, str]:
-    headers = req.scope.headers
-    get_all = getattr(headers, "get_all", None)
-    values = (
-        get_all("cookie")
-        if get_all is not None
-        else [
-            value for key, value in headers.items() if key.lower() == "cookie"
-        ]
-    )
-    if type(values) is list and not values:
-        return {}
-    cookies = SimpleCookie()
-    try:
-        for value in values:
-            cookies.load(value)
-    except CookieError as exc:
-        raise HTTPError(400, "Malformed Cookie header") from exc
-    return {key: morsel.value for key, morsel in cookies.items()}
 
 
 def _simple_fields(fields: list[_Field]) -> bool:

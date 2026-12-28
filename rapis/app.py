@@ -18,6 +18,7 @@ from rapis.responses import (
 )
 from rapis.router import Router
 from rapis.types import (
+    _DEFAULT_MAX_BODY_SIZE,
     ExceptionHandler,
     HttpProtocol,
     Scope,
@@ -39,9 +40,10 @@ class App:
     Body parsers buffer up to `max_body_size` bytes (8 MiB by default).
     Set it to `None` to remove the application cap. If a body parser
     specifies a smaller cap, that still applies. Oversized bodies
-    return HTTP 413 before parsing. This only governs reads performed
-    by the framework: routes without a body parser do not read the
-    body automatically, and direct reads from `request.proto` bypass it.
+    return HTTP 413 before parsing. The cap also applies to
+    `await request.read()`. Routes without a body parser do not read
+    automatically; direct reads from `request.proto` bypass the cap
+    and body cache.
 
     Pass an async context manager factory as `lifespan` to initialise
     resources before accepting requests and release them at graceful
@@ -60,7 +62,7 @@ class App:
         exception_handlers: dict[type, ExceptionHandler[Any]] | None = None,
         *,
         lifespan: Lifespan | None = None,
-        max_body_size: int | None = 8 * 1024 * 1024,
+        max_body_size: int | None = _DEFAULT_MAX_BODY_SIZE,
     ) -> None:
         if max_body_size is not None and (
             not isinstance(max_body_size, int)
@@ -142,6 +144,7 @@ class App:
             resolve,
             self.router.outer_middlewares,
             self.exception_handlers,
+            self._max_body_size,
         )
 
     async def _build_and_handle(self, scope: Any, proto: Any) -> None:

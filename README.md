@@ -94,6 +94,35 @@ Parameters annotated with `Annotated[T, msgspec.Meta(...)]` keep their
 validation constraints for path, query, JSON, headers, cookies and multipart
 parsing.
 
+## Manual body and cookie access
+
+Use `await request.read()` when a route or middleware needs raw bytes.
+The first read buffers the body under the application limit (8 MiB by
+default), and subsequent reads reuse the same bytes. Body parsers share
+this cache, including when middleware has already read the body. A
+selected parser's smaller limit still applies. Read sequentially; do not
+mix this API with direct reads from `request.proto`, which bypass the
+framework's cap and cache. Assigning to `request.body` does not consume
+the transport.
+
+```python
+from rapis import Request, Response
+
+
+@router.post("/echo")
+async def echo(request: Request) -> Response:
+    response = Response(body=await request.read())
+    theme = request.cookies.get("theme", "light")
+    response.set_cookie("theme", theme, max_age=3600)
+    return response
+```
+
+Cookies default to Secure, HttpOnly and SameSite=Lax. For local HTTP
+development, explicitly pass `secure=False`. Use
+`response.delete_cookie("theme")` to expire a cookie, using the same
+path and domain as when setting it. Each call appends a separate
+Set-Cookie header.
+
 ## File and streaming responses
 
 Return a response object rather than writing to the RSGI protocol yourself:

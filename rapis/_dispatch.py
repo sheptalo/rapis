@@ -16,6 +16,7 @@ from rapis.responses import (
     internal_server_error,
 )
 from rapis.types import (
+    _DEFAULT_MAX_BODY_SIZE,
     ExceptionHandler,
     Handler,
     HttpProtocol,
@@ -29,6 +30,7 @@ logger = logging.getLogger("rapis")
 
 type ErrorMapper = Callable[[Exception, Request], Response | None]
 type Entry = Callable[[Scope, HttpProtocol], Awaitable[None]]
+type RequestFactory = Callable[..., Request]
 
 
 def build_entry(
@@ -36,19 +38,28 @@ def build_entry(
     resolve: Resolver,
     outer_middlewares: Sequence[Middleware],
     handlers: dict[type, ExceptionHandler[Any]],
+    max_body_size: int | None,
 ) -> Entry:
     """Select the RSGI entry point once, when the application builds."""
     map_error = _error_mapper(handlers)
+    make_request = (
+        Request
+        if max_body_size == _DEFAULT_MAX_BODY_SIZE
+        else functools.partial(Request, _body_limit=max_body_size)
+    )
     if not outer_middlewares:
-        return _entry_direct(static, resolve, map_error)
+        return _entry_direct(static, resolve, map_error, make_request)
     call = _serve(static, resolve, map_error)
     for mw in reversed(outer_middlewares):
         call = functools.partial(mw, call)
-    return _entry_chain(call, map_error)
+    return _entry_chain(call, map_error, make_request)
 
 
 def _entry_direct(
-    static: Static, resolve: Resolver, map_error: ErrorMapper
+    static: Static,
+    resolve: Resolver,
+    map_error: ErrorMapper,
+    make_request: RequestFactory,
 ) -> Entry:
     """Run a route without allocating Request unless the route needs it."""
 
@@ -59,13 +70,13 @@ def _entry_direct(
             if static and (table := static.get(path)) is not None:
                 func, render, bind = table.get(scope.method) or table["*"]
             else:
-                req = Request(scope, proto)
+                req = make_request(scope, proto)
                 func, render, bind = resolve(req, path)
             del path
             if bind is None:
                 response = await func()
             elif bind is True:
-                req = req if req is not None else Request(scope, proto)
+                req = req if req is not None else make_request(scope, proto)
                 response = await func(req)
             elif req is None and type(bind) is _ScalarFields:
                 # Only a failed query-only request needs a Request object.
@@ -78,29 +89,33 @@ def _entry_direct(
                     **(bind.parse(query, bind.fields) or bind.validate(query))
                 )
             else:
-                req = req if req is not None else Request(scope, proto)
+                req = req if req is not None else make_request(scope, proto)
                 response = await func(**bind(req))
             if render is not None:
                 response = render(response)
         except Exception as exc:  # noqa: BLE001 - RSGI exception boundary
             if req is None:
-                req = Request(scope, proto, _query=query)
+                req = make_request(scope, proto, _query=query)
             response = _handle_error(exc, req, map_error)
         if type(response) is Response:
             proto.response_bytes(
                 response.status, response.headers, response.body
             )
         else:
-            await _send_extended(scope, proto, response, req, map_error)
+            await _send_extended(
+                scope, proto, response, req, map_error, make_request
+            )
 
     return entry
 
 
-def _entry_chain(call: Handler, map_error: ErrorMapper) -> Entry:
+def _entry_chain(
+    call: Handler, map_error: ErrorMapper, make_request: RequestFactory
+) -> Entry:
     """Give outer middleware a Request before route lookup."""
 
     async def entry(scope: Scope, proto: HttpProtocol) -> None:
-        req = Request(scope, proto)
+        req = make_request(scope, proto)
         try:
             response = await call(req)
         except Exception as exc:  # noqa: BLE001 - RSGI exception boundary
@@ -110,7 +125,9 @@ def _entry_chain(call: Handler, map_error: ErrorMapper) -> Entry:
                 response.status, response.headers, response.body
             )
         else:
-            await _send_extended(scope, proto, response, req, map_error)
+            await _send_extended(
+                scope, proto, response, req, map_error, make_request
+            )
 
     return entry
 
@@ -153,12 +170,13 @@ async def _send_extended(
     response: Response,
     req: Request | None,
     map_error: ErrorMapper,
+    make_request: RequestFactory,
 ) -> None:
     if isinstance(response, FileResponse):
         try:
             transfer = await prepare_file(scope, response)
         except Exception as exc:  # noqa: BLE001 - before response starts
-            req = req if req is not None else Request(scope, proto)
+            req = req if req is not None else make_request(scope, proto)
             response = _handle_error(exc, req, map_error)
         else:
             transfer.send(proto)
