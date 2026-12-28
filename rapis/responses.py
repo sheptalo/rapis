@@ -70,3 +70,7 @@ def validation_error(exc: msgspec.ValidationError, _req: Request) -> Response:
 
 def decode_error(_exc: msgspec.DecodeError, _req: Request) -> Response:
     return Response(400, [_json_header], b'{"detail":"JSON Decode Error"}')
+
+
+def internal_server_error() -> Response:
+    return Response(500, [], b"Internal Server Error")

@@ -40,6 +40,24 @@ uv run --no-sync granian examples.lobby.main:app
 - If you change dependencies in `pyproject.toml`, run `uv sync` and include
   the resulting `uv.lock` changes.
 
+## Request execution
+
+- [`router.py`](rapis/router.py) records route declarations and defaults.
+- [`app.py`](rapis/app.py) owns application startup, shutdown and `build()`.
+- [`_build/`](rapis/_build/) compiles routes into a static lookup and dynamic
+  resolver. Each target contains the handler, optional serializer and
+  argument binder. Inner middleware is compiled into the handler here.
+- [`_dispatch.py`](rapis/_dispatch.py) selects the RSGI entry point at build
+  time. The direct entry allocates `Request` only when needed. The outer
+  middleware entry creates it before resolving the route, so middleware can
+  inspect or modify it before and after the handler runs.
+- [`_send.py`](rapis/_send.py) prepares file responses and streams. Ordinary
+  `Response` objects go straight to `proto.response_bytes` in the entry point.
+
+Keep the two entry paths separate: they have different request allocation
+and middleware semantics. Share operations outside the timed request path
+when possible.
+
 ## Run the checks
 
 These are the [CI checks](.github/workflows/ci.yml) for Python 3.12.
