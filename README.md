@@ -81,6 +81,31 @@ async def search(
 curl 'http://127.0.0.1:8000/search?tag=a&tag=b' -H 'X-Request-ID: demo'
 ```
 
+Use a `msgspec.Struct` when several query fields belong to one model:
+
+```python
+from msgspec import Struct
+from rapis import FromQuery
+
+
+class Filters(Struct):
+    search: str = ""
+    limit: int = 20
+
+
+@router.get("/items")
+async def items(filters: FromQuery[Filters]) -> Filters:
+    return filters
+```
+
+`GET /items?search=python&limit=10` binds a `Filters` instance.
+The argument name is not a query key. The model receives the flat query
+using its encoded field names, defaults, and validation rules. Collection
+fields receive repeated values; nested objects are not decoded from
+query strings. Other query arguments can read the same query independently.
+A model with `forbid_unknown_fields=True` rejects any key outside the model,
+even if another query argument uses it.
+
 Use `FromBody[T]` for JSON, including entire `msgspec.Struct` bodies.
 Source annotations work alongside explicit parser decorators and router defaults
 for the other parameters; unmarked parameters still need an existing source or a
