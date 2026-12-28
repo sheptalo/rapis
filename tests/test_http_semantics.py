@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -188,15 +189,23 @@ def test_credentialed_cors_and_shared_response() -> None:
 
     router = Router()
     router.outer_middlewares.append(
-        CORSMiddleware((_ORIGIN,), allow_credentials=True)
+        CORSMiddleware(
+            (_ORIGIN,),
+            allow_credentials=True,
+            expose_headers=("X-Request-ID", "Content-Disposition"),
+        )
     )
     shared = Response(
         headers=[
             ("Vary", "Accept-Encoding, Origin"),
             ("Set-Cookie", "a=1"),
             ("Set-Cookie", "b=2"),
+            ("X-Request-ID", "id"),
+            ("Access-Control-Expose-Headers", "X-Stale"),
+            ("access-control-expose-headers", "X-Other"),
         ],
     )
+    original = shared.headers.copy()
 
     @router.get("/")
     async def handler() -> Response:
@@ -210,6 +219,10 @@ def test_credentialed_cors_and_shared_response() -> None:
         assert allowed.headers["access-control-allow-credentials"] == "true"
         assert allowed.headers.get_all("vary") == ["Accept-Encoding, Origin"]
         assert allowed.headers.get_all("set-cookie") == ["a=1", "b=2"]
+        assert allowed.headers.get_all("access-control-expose-headers") == [
+            "X-Request-ID, Content-Disposition"
+        ]
+        assert allowed.headers["x-request-id"] == "id"
         for headers in (
             {},
             {"origin": "https://denied.example"},
@@ -218,17 +231,77 @@ def test_credentialed_cors_and_shared_response() -> None:
             denied = client.get("/", headers=headers)
             assert "access-control-allow-origin" not in denied.headers
             assert "access-control-allow-credentials" not in denied.headers
+            assert "access-control-expose-headers" not in denied.headers
             assert denied.headers.get_all("vary") == [
                 "Accept-Encoding, Origin"
             ]
-    assert len(shared.headers) == 3
+    assert shared.headers == original
+
+
+def test_default_cors_preserves_manual_exposed_headers() -> None:
+    router = Router()
+    router.outer_middlewares.append(CORSMiddleware())
+
+    @router.get("/manual")
+    async def manual() -> Response:
+        return Response(
+            headers=[("Access-Control-Expose-Headers", "X-Manual")]
+        )
+
+    @router.get("/default")
+    async def default() -> Response:
+        return Response()
+
+    with TestClient(App(router)) as client:
+        headers = {"origin": _ORIGIN}
+        assert (
+            client.get("/manual", headers=headers).headers[
+                "access-control-expose-headers"
+            ]
+            == "X-Manual"
+        )
+        assert (
+            "access-control-expose-headers"
+            not in client.get("/default", headers=headers).headers
+        )
+
+
+def test_cors_expose_wildcard_without_credentials() -> None:
+    router = Router()
+    router.outer_middlewares.append(CORSMiddleware(expose_headers=("*",)))
+
+    @router.get("/")
+    async def handler() -> Response:
+        return Response(headers=[("X-Example", "value")])
+
+    with TestClient(App(router)) as client:
+        response = client.get("/", headers={"Origin": _ORIGIN})
+        assert response.headers["access-control-expose-headers"] == "*"
+    with pytest.raises(ValueError, match="explicit exposed headers"):
+        CORSMiddleware(
+            (_ORIGIN,), allow_credentials=True, expose_headers=("*",)
+        )
+
+
+@pytest.mark.parametrize(
+    "names", [("",), ("X Bad",), ("X-A, X-B",), ("X-A\r\nFake: yes",), "X-A"]
+)
+def test_invalid_exposed_header_names(names: Sequence[str]) -> None:
+    with pytest.raises(ValueError, match="HTTP header names"):
+        CORSMiddleware(expose_headers=names)
 
 
 @pytest.mark.parametrize("method, expected", [("POST", 204), ("DELETE", 400)])
 def test_credentialed_preflight(method: str, expected: int) -> None:
     router = Router()
     router.outer_middlewares.append(
-        CORSMiddleware((_ORIGIN,), ("POST",), 600, allow_credentials=True)
+        CORSMiddleware(
+            (_ORIGIN,),
+            ("POST",),
+            600,
+            allow_credentials=True,
+            expose_headers=("X-Request-ID",),
+        )
     )
     with TestClient(App(router)) as client:
         response = client.options(
@@ -240,6 +313,7 @@ def test_credentialed_preflight(method: str, expected: int) -> None:
             },
         )
         assert response.status_code == expected
+        assert "access-control-expose-headers" not in response.headers
         if expected == 204:
             assert response.headers["access-control-allow-origin"] == _ORIGIN
             assert (
@@ -275,7 +349,11 @@ def test_credentialed_method_wildcard_echoes_concrete_method() -> None:
 def test_cors_survives_escaped_errors_and_file_errors(tmp_path: Path) -> None:
     router = Router()
     router.outer_middlewares.append(
-        CORSMiddleware((_ORIGIN,), allow_credentials=True)
+        CORSMiddleware(
+            (_ORIGIN,),
+            allow_credentials=True,
+            expose_headers=("X-Request-ID",),
+        )
     )
 
     class BrokenError(Exception):
@@ -327,6 +405,9 @@ def test_cors_survives_escaped_errors_and_file_errors(tmp_path: Path) -> None:
             assert result.headers.get_all(
                 "access-control-allow-credentials"
             ) == ["true"]
+            assert result.headers.get_all("access-control-expose-headers") == [
+                "X-Request-ID"
+            ]
             assert result.headers.get_all("vary") == ["origin"]
 
 
@@ -357,7 +438,10 @@ from rapis import App, Router, Response, CORSMiddleware, GZipMiddleware
 
 r = Router()
 r.outer_middlewares.append(
-    CORSMiddleware(("https://allowed.example",), allow_credentials=True)
+    CORSMiddleware(
+        ("https://allowed.example",), allow_credentials=True,
+        expose_headers=("X-Request-ID",),
+    )
 )
 r.outer_middlewares.append(GZipMiddleware(minimum_size=1))
 
@@ -491,9 +575,23 @@ def test_granian_http_semantics(tmp_path: Path) -> None:
                     response.getheader("Access-Control-Allow-Credentials")
                     == "true"
                 )
+                assert (
+                    response.getheader("Access-Control-Expose-Headers")
+                    == "X-Request-ID"
+                )
                 assert response.read() == b"Internal Server Error"
+                connection.request("GET", "/head", headers={"Origin": _ORIGIN})
+                response = connection.getresponse()
+                assert response.getheader("Access-Control-Expose-Headers") == (
+                    "X-Request-ID"
+                )
+                assert response.read() == b"representation"
                 connection.request("GET", "/head")
-                assert connection.getresponse().read() == b"representation"
+                response = connection.getresponse()
+                assert (
+                    response.getheader("Access-Control-Expose-Headers") is None
+                )
+                assert response.read() == b"representation"
             finally:
                 connection.close()
         finally:

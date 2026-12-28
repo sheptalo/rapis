@@ -249,6 +249,7 @@ router.outer_middlewares.insert(
     CORSMiddleware(
         allow_origins=("https://frontend.example",),
         allow_credentials=True,
+        expose_headers=("X-Request-ID", "Content-Disposition"),
     ),
 )
 ```
@@ -259,6 +260,14 @@ requests are checked against the configured methods and origins; successful
 preflight does not authorize an application operation. A wildcard origin
 cannot be combined with credentials. By default requested preflight headers
 are echoed, so existing Authorization header flows continue to work.
+
+Set `expose_headers` to let cross-origin browser scripts read additional
+response headers. The middleware emits `Access-Control-Expose-Headers`
+on ordinary responses to allowed origins, including error responses.
+A nonempty configuration replaces handler-provided exposure headers;
+the empty default leaves them unchanged. Use explicit header names with
+credentials; `("*",)` is available only without credentials. Browsers
+never expose forbidden response headers such as `Set-Cookie`.
 
 ## More
 
