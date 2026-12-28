@@ -163,12 +163,14 @@ def test_granian_file_stream_and_disconnect(tmp_path: Path) -> None:
                     received += chunk
 
             deadline = time.monotonic() + 5
-            while (
-                not (tmp_path / "closed").exists()
-                and time.monotonic() < deadline
-            ):
+            closed = tmp_path / "closed"
+            while time.monotonic() < deadline:
+                # The file becomes visible before write_text finishes.
+                if closed.exists() and closed.read_text() == "yes":
+                    break
                 time.sleep(0.05)
-            assert (tmp_path / "closed").read_text() == "yes"
+            else:
+                pytest.fail("stream generator did not close")
             assert _request(port, "GET", "/health")[0] == 200
         finally:
             server.terminate()

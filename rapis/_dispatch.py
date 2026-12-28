@@ -8,7 +8,8 @@ from weakref import WeakKeyDictionary
 
 from rapis import types
 from rapis._build import Resolver, Static
-from rapis._send import prepare_file, send_stream
+from rapis._send import prepare_file, send_bodyless, send_stream
+from rapis.middleware.cors import CORSMiddleware
 from rapis.parser import _ScalarFields
 from rapis.responses import (
     FileResponse,
@@ -27,6 +28,7 @@ from rapis.types import (
 )
 
 logger = logging.getLogger("rapis")
+_BODYLESS = frozenset(range(100, 200)) | {204, 205, 304}
 
 type ErrorMapper = Callable[[Exception, Request], Response | None]
 type Entry = Callable[[Scope, HttpProtocol], Awaitable[None]]
@@ -52,10 +54,14 @@ def build_entry(
     call = _serve(static, resolve, map_error)
     for mw in reversed(outer_middlewares):
         call = functools.partial(mw, call)
-    return _entry_chain(call, map_error, make_request)
+    cors = next(
+        (mw for mw in outer_middlewares if isinstance(mw, CORSMiddleware)),
+        None,
+    )
+    return _entry_chain(call, map_error, make_request, cors)
 
 
-def _entry_direct(
+def _entry_direct(  # noqa: C901 - keep the request fast path inline
     static: Static,
     resolve: Resolver,
     map_error: ErrorMapper,
@@ -63,7 +69,7 @@ def _entry_direct(
 ) -> Entry:
     """Run a route without allocating Request unless the route needs it."""
 
-    async def entry(scope: Scope, proto: HttpProtocol) -> None:
+    async def entry(scope: Scope, proto: HttpProtocol) -> None:  # noqa: C901
         req = query = None
         try:
             path = scope.path
@@ -98,9 +104,13 @@ def _entry_direct(
                 req = make_request(scope, proto, _query=query)
             response = _handle_error(exc, req, map_error)
         if type(response) is Response:
-            proto.response_bytes(
-                response.status, response.headers, response.body
-            )
+            status = response.status
+            headers = response.headers
+            body = response.body
+            if (body or headers) and status in _BODYLESS:
+                send_bodyless(proto, response)
+                return
+            proto.response_bytes(status, headers, body)
         else:
             await _send_extended(
                 scope, proto, response, req, map_error, make_request
@@ -110,7 +120,10 @@ def _entry_direct(
 
 
 def _entry_chain(
-    call: Handler, map_error: ErrorMapper, make_request: RequestFactory
+    call: Handler,
+    map_error: ErrorMapper,
+    make_request: RequestFactory,
+    cors: CORSMiddleware | None,
 ) -> Entry:
     """Give outer middleware a Request before route lookup."""
 
@@ -120,13 +133,19 @@ def _entry_chain(
             response = await call(req)
         except Exception as exc:  # noqa: BLE001 - RSGI exception boundary
             response = _handle_error(exc, req, map_error)
+            if cors is not None:
+                response = cors._decorate(response, req)  # noqa: SLF001
         if type(response) is Response:
-            proto.response_bytes(
-                response.status, response.headers, response.body
-            )
+            status = response.status
+            headers = response.headers
+            body = response.body
+            if (body or headers) and status in _BODYLESS:
+                send_bodyless(proto, response)
+                return
+            proto.response_bytes(status, headers, body)
         else:
             await _send_extended(
-                scope, proto, response, req, map_error, make_request
+                scope, proto, response, req, map_error, make_request, cors
             )
 
     return entry
@@ -164,13 +183,14 @@ def _serve(
     return serve
 
 
-async def _send_extended(
+async def _send_extended(  # noqa: C901 - distinct response transport paths
     scope: Scope,
     proto: HttpProtocol,
     response: Response,
     req: Request | None,
     map_error: ErrorMapper,
     make_request: RequestFactory,
+    cors: CORSMiddleware | None = None,
 ) -> None:
     if isinstance(response, FileResponse):
         try:
@@ -178,15 +198,29 @@ async def _send_extended(
         except Exception as exc:  # noqa: BLE001 - before response starts
             req = req if req is not None else make_request(scope, proto)
             response = _handle_error(exc, req, map_error)
+            if cors is not None:
+                response = cors._decorate(response, req)  # noqa: SLF001
         else:
             transfer.send(proto)
             return
     # An exception handler may replace a missing file with another file or
     # a stream. Do not map a second preparation/send failure recursively.
     if isinstance(response, FileResponse):
-        (await prepare_file(scope, response)).send(proto)
+        try:
+            transfer = await prepare_file(scope, response)
+        except Exception:  # noqa: BLE001 - prevent recursive file errors
+            response = _unhandled()
+            if cors is not None and req is not None:
+                response = cors._decorate(response, req)  # noqa: SLF001
+            proto.response_bytes(
+                response.status, response.headers, response.body
+            )
+        else:
+            transfer.send(proto)
     elif isinstance(response, StreamingResponse):
         await send_stream(scope, proto, response)
+    elif response.status in _BODYLESS:
+        send_bodyless(proto, response)
     else:
         proto.response_bytes(response.status, response.headers, response.body)
 

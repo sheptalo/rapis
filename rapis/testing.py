@@ -90,7 +90,8 @@ class _TestStream:
 
 
 class _Protocol:
-    def __init__(self, chunks: Iterable[bytes]) -> None:
+    def __init__(self, chunks: Iterable[bytes], method: str = "GET") -> None:
+        self.method = method
         self._chunks: Iterable[bytes] | None = chunks
         self.response: TestResponse | None = None
         self._stream: _TestStream | None = None
@@ -128,6 +129,19 @@ class _Protocol:
         self, status: int, headers: Headers, body: bytes
     ) -> None:
         if self.response is None:
+            # Model the built-in server's bodyless HEAD framing, without
+            # pretending to run the HTTP transport in process.
+            if self.method == "HEAD":
+                if (
+                    body
+                    and status >= 200
+                    and status not in (204, 205, 304)
+                    and not any(
+                        key.lower() == "content-length" for key, _ in headers
+                    )
+                ):
+                    headers = [*headers, ("content-length", str(len(body)))]
+                body = b""
             self.response = TestResponse(status, HTTPHeaders(headers), body)
 
     def response_file(self, status: int, headers: Headers, file: str) -> None:
@@ -246,7 +260,7 @@ class TestClient:
 
         request_headers, chunks = _prepare_body(headers, content, json)
         scope = _Scope(method.upper(), unquote(path), query, request_headers)
-        protocol = _Protocol(chunks)
+        protocol = _Protocol(chunks, scope.method)
 
         async def run() -> TestResponse:
             await self.app.__rsgi__(scope, protocol)

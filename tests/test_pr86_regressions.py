@@ -290,7 +290,12 @@ def test_route_precedence_against_registration_order_oracle(
                             }
                         else:
                             assert result.status_code == 405
-                            assert result.headers["allow"] == allowed
+                            expected = {"OPTIONS", allowed}
+                            if allowed == "GET":
+                                expected.add("HEAD")
+                            assert result.headers["allow"] == ", ".join(
+                                sorted(expected)
+                            )
                         break
                 else:
                     assert result.status_code == 404

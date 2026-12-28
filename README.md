@@ -196,6 +196,45 @@ uv run --locked pytest --cov --cov-report=term-missing
 CI reports Python line and branch coverage in the Python 3.12 job summary.
 The C extension is not included in that percentage.
 
+## HTTP methods and CORS
+
+For a path without a wildcard handler, GET also handles HEAD unless HEAD is
+registered explicitly. The GET handler observes the original HEAD method;
+Granian handles ordinary HEAD response framing and omits the body. The
+in-process TestClient follows HEAD semantics too. File and stream HEAD
+responses do not read response contents. A path's explicit OPTIONS handler
+wins; otherwise OPTIONS returns 204 with the path's allowed methods, without
+executing the route or its inner middleware. Unknown paths remain 404.
+A 405 response includes the same Allow list. Registered wildcard handlers keep
+their existing precedence.
+
+Responses with statuses 1xx, 204, 205 and 304 do not carry a body. The
+framework is a final-response API, not an informational-response API.
+Content-Length is removed for 1xx and 204, reset to zero for 205, and
+may be supplied for the corresponding representation on 304. Granian
+can omit that optional 304 header.
+
+For browser APIs with credentials, declare the permitted origins:
+
+```python
+from rapis import CORSMiddleware
+
+router.outer_middlewares.insert(
+    0,
+    CORSMiddleware(
+        allow_origins=("https://frontend.example",),
+        allow_credentials=True,
+    ),
+)
+```
+
+Install CORS as the first root outer middleware; allowed origins receive its
+headers on mapped errors, including unhandled 500 responses. Preflight
+requests are checked against the configured methods and origins; successful
+preflight does not authorize an application operation. A wildcard origin
+cannot be combined with credentials. By default requested preflight headers
+are echoed, so existing Authorization header flows continue to work.
+
 ## More
 
 - [Documentation](https://github.com/sheptalo/rapis/wiki): routing, request handling, responses,

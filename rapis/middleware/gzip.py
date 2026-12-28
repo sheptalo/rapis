@@ -29,7 +29,6 @@ class GZipMiddleware:
         if (
             not response.body
             or len(response.body) < self.minimum_size
-            or request.scope.method == "HEAD"
             or response.status < 200
             or response.status in (204, 205, 206, 304)
             or not _can_gzip(response.headers)

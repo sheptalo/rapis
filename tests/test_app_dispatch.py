@@ -270,7 +270,10 @@ def test_method_not_allowed_lists_allowed_methods() -> None:
     async def post_x() -> None: ...
 
     proto = call(App(router), "DELETE", "/x")
-    assert (proto.status, proto.headers) == (405, [("allow", "GET, POST")])
+    assert (proto.status, proto.headers) == (
+        405,
+        [("allow", "GET, HEAD, OPTIONS, POST")],
+    )
 
 
 def test_crud_shortcuts_dispatch_on_the_same_path() -> None:
@@ -311,7 +314,7 @@ def test_crud_shortcuts_dispatch_on_the_same_path() -> None:
     denied = call(app, "GET", "/items/7")
     assert (denied.status, denied.headers) == (
         405,
-        [("allow", "DELETE, PATCH, PUT")],
+        [("allow", "DELETE, OPTIONS, PATCH, PUT")],
     )
 
 
@@ -746,9 +749,7 @@ class Crash:
         raise RuntimeError("boom")
 
 
-def test_outer_middleware_raised_error_is_mapped_without_cors() -> None:
-    # контракт: мидлварь возвращает Response; бросок мимо CORS даёт статус
-    # из маппинга на входе, но CORS-заголовков не будет
+def test_outer_middleware_raised_error_is_mapped_with_cors() -> None:
     router = Router()
     router.outer_middlewares.append(
         CORSMiddleware(allow_origins=["https://example.com"])
@@ -760,9 +761,10 @@ def test_outer_middleware_raised_error_is_mapped_without_cors() -> None:
 
     proto = call(App(router), headers={"origin": "https://example.com"})
     assert (proto.status, proto.payload) == (403, b'{"detail":"no"}')
-    assert all(
-        name != "access-control-allow-origin" for name, _ in proto.headers
-    )
+    assert (
+        "access-control-allow-origin",
+        "https://example.com",
+    ) in proto.headers
 
 
 def test_outer_middleware_returned_error_gets_cors() -> None:
@@ -990,7 +992,10 @@ def test_cors_preflight_echoes_headers_and_respects_origin() -> None:
         "access-control-allow-methods": "POST",
         "access-control-max-age": "42",
         "access-control-allow-headers": "content-type",
-        "vary": "origin",
+        "vary": (
+            "origin, access-control-request-method, "
+            "access-control-request-headers"
+        ),
     }
 
     del headers["access-control-request-headers"]
@@ -1000,7 +1005,7 @@ def test_cors_preflight_echoes_headers_and_respects_origin() -> None:
 
     headers["origin"] = "https://other.example"
     proto = call(app, "OPTIONS", headers=headers)
-    assert proto.status == 404
+    assert proto.status == 400
     assert "access-control-allow-origin" not in dict(proto.headers)
 
 
@@ -1121,7 +1126,6 @@ def test_gzip_negotiates_accept_encoding(
         ("GET", 205, [], b"body"),
         ("GET", 206, [], b"body"),
         ("GET", 304, [], b"body"),
-        ("HEAD", 200, [], b"body"),
         ("GET", 200, [("Content-Encoding", "br")], b"body"),
         ("GET", 200, [("Content-Range", "bytes 0-3/10")], b"body"),
         ("GET", 200, [("Cache-Control", "public, No-Transform")], b"body"),
@@ -1140,11 +1144,19 @@ def test_gzip_leaves_ineligible_responses_unchanged(
         return Response(status, headers, body)
 
     proto = call(App(router), method, headers={"accept-encoding": "gzip"})
-    assert (proto.status, proto.headers, proto.payload) == (
-        status,
-        headers,
-        body,
-    )
+    # The gzip middleware leaves the content alone; the response sender
+    # then suppresses bodies forbidden by the response status.
+    assert "content-encoding" not in dict(proto.headers)
+    if status < 200 or status in (204, 205, 304):
+        assert (proto.status, proto.payload) == (status, b"")
+        expected = [("content-length", "0")] if status == 205 else []
+        assert proto.headers == expected
+    else:
+        assert (proto.status, proto.headers, proto.payload) == (
+            status,
+            headers,
+            body,
+        )
 
 
 @pytest.mark.parametrize(

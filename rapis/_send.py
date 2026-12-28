@@ -12,9 +12,27 @@ from urllib.parse import quote
 
 from rapis.exceptions import HTTPError
 from rapis.responses import FileResponse, StreamingResponse
-from rapis.types import Headers, HttpProtocol, HttpStream, Scope
+from rapis.types import Headers, HttpProtocol, HttpStream, Response, Scope
 
 _RANGE = re.compile(r"bytes=([0-9]*)-([0-9]*)", re.IGNORECASE | re.ASCII)
+
+
+def send_bodyless(proto: HttpProtocol, response: Response) -> None:
+    """Suppress status-forbidden bodies without mutating shared responses.
+
+    A caller may supply a representation Content-Length for 304.
+    1xx/204 cannot carry Content-Length; 205 must carry no content.
+    """
+    status = response.status
+    headers = [
+        (name, value)
+        for name, value in response.headers
+        if name.lower() != "transfer-encoding"
+        and (status == 304 or name.lower() != "content-length")
+    ]
+    if status == 205:
+        headers.append(("content-length", "0"))
+    proto.response_bytes(status, headers, b"")
 
 
 def _without_body(status: int) -> bool:
@@ -96,8 +114,7 @@ class FileTransfer:
             )
 
 
-async def prepare_file(scope: Scope, response: FileResponse) -> FileTransfer:
-    path = os.fspath(response.path)
+async def _stat_file(path: str) -> os.stat_result:
     try:
         info = await asyncio.to_thread(os.stat, path)
     except (FileNotFoundError, NotADirectoryError) as exc:
@@ -106,14 +123,21 @@ async def prepare_file(scope: Scope, response: FileResponse) -> FileTransfer:
         raise HTTPError(403, "File is not accessible") from exc
     if not stat.S_ISREG(info.st_mode):
         raise HTTPError(404, "File not found")
+    return info
 
+
+async def prepare_file(scope: Scope, response: FileResponse) -> FileTransfer:
+    path = os.fspath(response.path)
+    info = await _stat_file(path)
     size = info.st_size
     status = response.status
+    excluded = {"content-range", "transfer-encoding"}
+    if status != 304:
+        excluded.add("content-length")
     headers = [
         (name, value)
         for name, value in response.headers
-        if name.lower()
-        not in ("content-length", "content-range", "transfer-encoding")
+        if name.lower() not in excluded
     ]
     media_type = (
         response.media_type
@@ -184,7 +208,7 @@ async def send_stream(
             headers = [
                 (key, value)
                 for key, value in headers
-                if key.lower() not in ("content-length", "transfer-encoding")
+                if key.lower() != "content-length" or response.status == 304
             ]
             if response.status == 205:
                 headers.append(("content-length", "0"))
