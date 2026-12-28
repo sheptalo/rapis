@@ -27,8 +27,8 @@ jobs:
       - run: uv sync --locked
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
-      - run: uv run --no-sync ty check rapis
-      - run: uv run --no-sync mypy rapis
+      - run: uv run --no-sync ty check --error unused-ignore-comment rapis tests/typing
+      - run: uv run --no-sync mypy rapis tests/typing
 
   test:
     name: Tests (Python ${{ matrix.python-version }})

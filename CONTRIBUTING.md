@@ -65,10 +65,14 @@ These are the [CI checks](.github/workflows/ci.yml) for Python 3.12.
 ```bash
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
-uv run --no-sync ty check rapis
-uv run --no-sync mypy rapis
+uv run --no-sync ty check --error unused-ignore-comment rapis tests/typing
+uv run --no-sync mypy rapis tests/typing
 uv run --no-sync pytest -q --cov --cov-report=term-missing
 ```
+
+The static fixtures in `tests/typing/` check the public API from a user's
+application, including return types and invalid argument calls. Unused
+expected-error ignores fail CI.
 
 The partial `stubs/multipart.pyi` describes the untyped `multipart` API used
 by Rapis, not the similarly named `python-multipart` package. It is only
