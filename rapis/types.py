@@ -245,7 +245,7 @@ class Request(msgspec.Struct):
         self._body_state = "read"
         # A route cap can be narrowed during an outer middleware read.
         if self._body_limit is not None and self._body_limit != limit:
-            self._restrict_body_limit(self._body_limit)
+            self._set_body_limit(self._body_limit)
         return self.body
 
     def _cached_body(self) -> bytes:
@@ -257,10 +257,14 @@ class Request(msgspec.Struct):
             "Request body reading is already in progress or failed"
         )
 
-    def _restrict_body_limit(self, limit: int) -> None:
-        """Select a smaller route cap before running its middleware."""
+    def _set_body_limit(self, limit: int | None) -> None:
+        """Apply the compiled limit, including to a cached body."""
         self._body_limit = limit
-        if self._body_state == "read" and len(self.body) > limit:
+        if (
+            limit is not None
+            and self._body_state == "read"
+            and len(self.body) > limit
+        ):
             self._body_state = "too_large"
             raise HTTPError(413, "Request body too large")
 

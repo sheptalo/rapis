@@ -88,13 +88,13 @@ def compile_handler(
     if inner and _takes_request(func, params):
         call = _request_pipeline(func, render)
     elif specialize and render is _identity:
-        call = _response_pipeline(func, bind, needs_body)
+        call = _response_pipeline(func, bind, needs_body, body_limit)
     elif specialize and return_type is type(None):
         call = _empty_pipeline(
-            func, bind, needs_body, empty_status(spec.status)
+            func, bind, needs_body, body_limit, empty_status(spec.status)
         )
     else:
-        call = _pipeline(func, bind, needs_body, render)
+        call = _pipeline(func, bind, needs_body, body_limit, render)
     for mw in reversed(inner):
         call = functools.partial(mw, call)
     if body_limit is not None and body_limit != max_body_size:
@@ -104,7 +104,7 @@ def compile_handler(
 
 def _route_body_limit(call: Handler, limit: int) -> Handler:
     async def run(req: Request) -> Response:
-        req._restrict_body_limit(limit)  # noqa: SLF001 - compiled route cap
+        req._set_body_limit(limit)  # noqa: SLF001 - compiled route cap
         return await call(req)
 
     return run
@@ -150,6 +150,7 @@ def _response_pipeline(
     func: Callable[..., Awaitable[Response]],
     bind: ParserCallable | None,
     needs_body: bool,
+    body_limit: int | None,
 ) -> Handler:
     if bind is None:
 
@@ -161,6 +162,7 @@ def _response_pipeline(
     if needs_body:
 
         async def with_body(req: Request) -> Response:
+            req._set_body_limit(body_limit)  # noqa: SLF001 - compiled cap
             await req.read()
             return await func(**bind(req))
 
@@ -176,6 +178,7 @@ def _empty_pipeline(
     func: Callable[..., Awaitable[Any]],
     bind: ParserCallable | None,
     needs_body: bool,
+    body_limit: int | None,
     status: int,
 ) -> Handler:
     if bind is None:
@@ -189,6 +192,7 @@ def _empty_pipeline(
     if needs_body:
 
         async def with_body(req: Request) -> Response:
+            req._set_body_limit(body_limit)  # noqa: SLF001 - compiled cap
             await req.read()
             await func(**bind(req))
             return Response(status)
@@ -206,6 +210,7 @@ def _pipeline(
     func: Callable[..., Awaitable[Any]],
     bind: ParserCallable | None,
     needs_body: bool,
+    body_limit: int | None,
     render: SerializerCallable,
 ) -> Handler:
     if bind is None:
@@ -219,6 +224,7 @@ def _pipeline(
     if needs_body:
 
         async def run_body(req: Request) -> Response:
+            req._set_body_limit(body_limit)  # noqa: SLF001 - compiled cap
             await req.read()
             result = await func(**bind(req))
             return render(result)

@@ -253,7 +253,7 @@ def test_route_limit_applies_if_outer_read_is_in_progress() -> None:
         request = Request(SimpleNamespace(), Slow(), _body_limit=10)
         pending = asyncio.create_task(request.read())
         await started.wait()
-        request._restrict_body_limit(4)  # noqa: SLF001 - route selection
+        request._set_body_limit(4)  # noqa: SLF001 - route selection
         release.set()
         with pytest.raises(HTTPError) as raised:
             await pending
@@ -409,3 +409,103 @@ def test_cookie_max_age_must_be_integer() -> None:
     with pytest.raises(TypeError, match="max_age"):
         response.set_cookie("example", "value", max_age=True)
     assert response.headers == []
+
+
+@pytest.mark.parametrize("layer", ["inner", "outer"])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("cap", ["app", "route"])
+@pytest.mark.parametrize("result", ["raw", "empty", "json"])
+def test_replacement_request_cannot_bypass_compiled_body_cap(
+    layer: str, cached: bool, cap: str, result: str
+) -> None:
+    router = Router()
+    parser = BodyParser()
+    if cap == "route":
+        parser.max_body_size = 11
+    app_limit = 11 if cap == "app" else None
+    hits = []
+
+    async def replace(handler: Handler, request: Request) -> Response:
+        replacement = Request(request.scope, request.proto)
+        if cached:
+            await replacement.read()
+        return await handler(replacement)
+
+    (
+        router.middlewares if layer == "inner" else router.outer_middlewares
+    ).append(replace)
+
+    if result == "raw":
+
+        @router.post("/")
+        @parser
+        async def handler_raw(value: int) -> Response:
+            hits.append(value)
+            return Response()
+
+    elif result == "empty":
+
+        @router.post("/")
+        @parser
+        async def handler_empty(value: int) -> None:
+            hits.append(value)
+
+    else:
+
+        @router.post("/")
+        @parser
+        async def handler_json(value: int) -> int:
+            hits.append(value)
+            return value
+
+    with TestClient(App(router, max_body_size=app_limit)) as client:
+        assert client.post("/", content=b'{"value":7} ').status_code == 413
+        response = client.post("/", content=b'{"value":7}')
+        assert response.status_code == (204 if result == "empty" else 200)
+    assert hits == [7]
+
+
+@pytest.mark.parametrize("layer", ["inner", "outer"])
+@pytest.mark.parametrize("result", ["raw", "empty", "json"])
+def test_replacement_request_honors_application_opt_out(
+    layer: str, result: str
+) -> None:
+    router = Router()
+    hits = []
+
+    async def replace(handler: Handler, request: Request) -> Response:
+        return await handler(Request(request.scope, request.proto))
+
+    (
+        router.middlewares if layer == "inner" else router.outer_middlewares
+    ).append(replace)
+
+    if result == "raw":
+
+        @router.post("/")
+        @BodyParser()
+        async def handler_raw(value: int) -> Response:
+            hits.append(value)
+            return Response()
+
+    elif result == "empty":
+
+        @router.post("/")
+        @BodyParser()
+        async def handler_empty(value: int) -> None:
+            hits.append(value)
+
+    else:
+
+        @router.post("/")
+        @BodyParser()
+        async def handler_json(value: int) -> int:
+            hits.append(value)
+            return value
+
+    # Larger than a manually constructed Request's default 8 MiB cap.
+    data = b'{"value":7}' + b" " * (8 * 1024 * 1024)
+    with TestClient(App(router, max_body_size=None)) as client:
+        response = client.post("/", content=data)
+        assert response.status_code == (204 if result == "empty" else 200)
+    assert hits == [7]
