@@ -236,4 +236,4 @@ def test_method_shortcuts(method: str) -> None:
 
     with TestClient(App(router)) as client:
         response = getattr(client, method)("/")
-        assert response.text == method.upper()
+        assert response.text == ("" if method == "head" else method.upper())

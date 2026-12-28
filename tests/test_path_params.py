@@ -108,7 +108,10 @@ def test_terminal_paths_keep_first_template_and_static_priority(
     assert request(app, "/items/new", "POST").status == 405
     assert call(app, "/items/007") == (200, b'{"slug":"007"}')
     denied = request(app, "/items/007", "DELETE")
-    assert (denied.status, denied.headers) == (405, [("allow", "GET, POST")])
+    assert (denied.status, denied.headers) == (
+        405,
+        [("allow", "GET, HEAD, OPTIONS, POST")],
+    )
     for prefix in prefixes:
         assert call(app, prefix + "/42") == (200, b'{"slug":"42"}')
         assert call(app, prefix + "/")[0] == 404
