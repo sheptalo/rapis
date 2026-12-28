@@ -53,7 +53,9 @@ class QueryParser(Parser):
     Assign to `router.parser` as a default, use as a route decorator
     with optional `fields`, or annotate parameters with `FromQuery[T]`.
     Scalars use the last value (as in `request.query`); collections
-    receive all values in order. Missing values use msgspec defaults.
+    receive all values in order. A msgspec.Struct parameter receives the
+    whole flat query, using its encoded field names, defaults and validation.
+    Other parameters still bind by name.
     """
 
     needs_body = False
@@ -62,14 +64,60 @@ class QueryParser(Parser):
         self.fields = fields
 
     def build(self, params: list[Param]) -> ParserCallable:
-        repeated = {p.name for p in params if _is_collection(p.type)}
-        if not repeated:
-            return bind_params(_fields(params), query=True)
-        model = _model(params)
-        convert, asdict = msgspec.convert, msgspec.structs.asdict
-        return lambda req: asdict(
-            convert(_query_values(req, repeated), model, strict=False)
-        )
+        fields: list[Param] = []
+        models: list[ParserCallable] = []
+        for p in params:
+            tp = strip_annotated(p.type)
+            origin = get_origin(tp) or tp
+            if isinstance(origin, type) and issubclass(origin, msgspec.Struct):
+                models.append(_bind_query_struct(p, tp))
+            else:
+                fields.append(p)
+        if not models:
+            return _bind_query_fields(fields)
+        if fields:
+            models.insert(0, _bind_query_fields(fields))
+        if len(models) == 1:
+            return models[0]
+
+        def bind(req: Request) -> _Arguments:
+            result: _Arguments = {}
+            for parser in models:
+                result.update(parser(req))
+            return result
+
+        return bind
+
+
+def _bind_query_fields(params: list[Param]) -> ParserCallable:
+    repeated = {p.name for p in params if _is_collection(p.type)}
+    if not repeated:
+        return bind_params(_fields(params), query=True)
+    model = _model(params)
+    convert, asdict = msgspec.convert, msgspec.structs.asdict
+    return lambda req: asdict(
+        convert(_query_values(req, repeated), model, strict=False)
+    )
+
+
+def _bind_query_struct(p: Param, tp: Any) -> ParserCallable:
+    repeated = {
+        f.encode_name
+        for f in msgspec.structs.fields(tp)
+        if _is_collection(f.type)
+    }
+    convert = msgspec.convert
+    name, model, default, required = p.name, p.type, p.default, p.required
+
+    def bind(req: Request) -> _Arguments:
+        values = _query_values(req, repeated) if repeated else req.query
+        return {
+            name: default
+            if not required and not values
+            else convert(values, model, strict=False)
+        }
+
+    return bind
 
 
 class BodyParser(Parser):
