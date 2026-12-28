@@ -1,6 +1,6 @@
 import logging
-from collections.abc import Callable, Sequence
-from typing import Any
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, Protocol
 
 from rapis.types import (
     HandlerSpec,
@@ -12,11 +12,15 @@ from rapis.types import (
 logger = logging.getLogger("rapis")
 
 
+class _RouteDecorator(Protocol):
+    def __call__[F: Callable[..., Awaitable[Any]]](self, func: F, /) -> F: ...
+
+
 class Router:
     """Group HTTP routes under a shared prefix and configuration.
 
     Register async handlers with `get`, `post`, `put`, `patch`,
-    `delete`, or the general `route` decorator. Use
+    `delete`, `head`, `options`, or the general `route` decorator. Use
     `include_router(child)` to nest a router; prefixes and inner
     middleware accumulate, while descendants
     inherit parser and serializer defaults unless they set their own.
@@ -43,26 +47,32 @@ class Router:
         path: str,
         methods: Sequence[str] = ("*",),
         status: int = 200,
-    ) -> Callable[..., Any]:
+    ) -> _RouteDecorator:
         upper = tuple(m.upper() for m in methods)
 
-        def deco(func: Callable[..., Any]) -> Callable[..., Any]:
+        def deco[F: Callable[..., Awaitable[Any]]](func: F) -> F:
             self.handlers.append(HandlerSpec(func, path, upper, status))
             return func
 
         return deco
 
-    def get(self, path: str, status: int = 200) -> Callable[..., Any]:
+    def get(self, path: str, status: int = 200) -> _RouteDecorator:
         return self.route(path, methods=("GET",), status=status)
 
-    def post(self, path: str, status: int = 200) -> Callable[..., Any]:
+    def post(self, path: str, status: int = 200) -> _RouteDecorator:
         return self.route(path, methods=("POST",), status=status)
 
-    def put(self, path: str, status: int = 200) -> Callable[..., Any]:
+    def put(self, path: str, status: int = 200) -> _RouteDecorator:
         return self.route(path, methods=("PUT",), status=status)
 
-    def patch(self, path: str, status: int = 200) -> Callable[..., Any]:
+    def patch(self, path: str, status: int = 200) -> _RouteDecorator:
         return self.route(path, methods=("PATCH",), status=status)
 
-    def delete(self, path: str, status: int = 200) -> Callable[..., Any]:
+    def delete(self, path: str, status: int = 200) -> _RouteDecorator:
         return self.route(path, methods=("DELETE",), status=status)
+
+    def head(self, path: str, status: int = 200) -> _RouteDecorator:
+        return self.route(path, methods=("HEAD",), status=status)
+
+    def options(self, path: str, status: int = 200) -> _RouteDecorator:
+        return self.route(path, methods=("OPTIONS",), status=status)
