@@ -1,3 +1,4 @@
+import re
 from collections.abc import Sequence
 
 import msgspec
@@ -12,6 +13,11 @@ class CORSMiddleware:
     An explicit origin allowlist is required when allowing credentials;
     the wildcard must not be used with credentials. By default requested
     preflight header names are echoed, including Authorization.
+
+    Set `expose_headers` to let browser scripts read additional response
+    headers on allowed origins. An empty list keeps handler-provided
+    exposure headers; a nonempty list replaces them. With credentials,
+    list explicit names instead of "*".
 
     Preflight requests check the configured origin and method independently
     of route matching. A successful preflight is not authorization to call
@@ -33,6 +39,7 @@ class CORSMiddleware:
         max_age: int = 600,
         *,
         allow_credentials: bool = False,
+        expose_headers: Sequence[str] = (),
     ) -> None:
         self.origins = frozenset(allow_origins)
         self.any_origin = "*" in self.origins
@@ -41,6 +48,22 @@ class CORSMiddleware:
         if max_age < 0:
             raise ValueError("max_age must be non-negative")
         self.allow_credentials = allow_credentials
+        if isinstance(expose_headers, str) or any(
+            not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", header)
+            for header in expose_headers
+        ):
+            raise ValueError("expose_headers must contain HTTP header names")
+        if allow_credentials and "*" in expose_headers:
+            raise ValueError(
+                "CORS credentials require explicit exposed headers"
+            )
+        self.exposed_headers = ", ".join(expose_headers)
+        self._managed_headers: tuple[str, ...] = (
+            "access-control-allow-origin",
+            "access-control-allow-credentials",
+        )
+        if self.exposed_headers:
+            self._managed_headers += ("access-control-expose-headers",)
         methods = tuple(
             dict.fromkeys(method.upper() for method in allow_methods)
         )
@@ -69,18 +92,17 @@ class CORSMiddleware:
         """Apply this policy to a response, including a mapped error."""
         allowed = self._allowed_origin(request)
         # Keep duplicate unrelated headers (e.g. Set-Cookie) and subclasses.
-        # This policy owns origin/credentials, avoiding stale values on a
-        # reused response or contradictory values from the handler.
+        # Replace managed CORS headers rather than mutating shared responses.
         headers = [
             (key, value)
             for key, value in response.headers
-            if key.lower()
-            not in (
-                "access-control-allow-origin",
-                "access-control-allow-credentials",
-            )
+            if key.lower() not in self._managed_headers
         ]
         headers.extend(self._origin_headers(allowed))
+        if allowed is not None and self.exposed_headers:
+            headers.append(
+                ("access-control-expose-headers", self.exposed_headers)
+            )
         if not any(
             key.lower() == "vary"
             and any(
