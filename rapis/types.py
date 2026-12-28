@@ -8,9 +8,13 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
+from io import SEEK_END, BytesIO
 from typing import Any, Literal, Protocol
 
 import msgspec
+
+from rapis._cookies import cookie_header, parse_cookies
+from rapis.exceptions import HTTPError
 
 try:
     from rapis._speedups import parse_query as parse_query
@@ -19,6 +23,7 @@ except ImportError:
 
 SERIALIZER_LITERAL = "__rapis_serializer__"
 PARSER_LITERAL = "__rapis_parsers__"
+_DEFAULT_MAX_BODY_SIZE = 8 * 1024 * 1024
 
 
 type Header = tuple[str, str]
@@ -44,11 +49,11 @@ class HttpStream(Protocol):
 class HttpProtocol(Protocol):
     """The RSGI server interface for an HTTP exchange.
 
-    Call `await request.proto()` to read the full body manually when a
-    parser has not already read it. Rapis sends the final `Response`
-    through this protocol; handlers normally return rather than send it.
-    Direct body reads through this protocol bypass the application's
-    body-parser size limit.
+    Use `await request.read()` for bounded, cached body access. Rapis
+    sends the final `Response` through this protocol; handlers normally
+    return rather than send it. Direct reads through this low-level
+    protocol bypass the application limit and body cache; do not mix
+    them with `Request.read()` or body parsers.
     """
 
     async def __call__(self) -> bytes: ...
@@ -104,14 +109,78 @@ class Response(msgspec.Struct):
     headers: Headers = msgspec.field(default_factory=list)
     body: bytes = b""
 
+    def set_cookie(
+        self,
+        key: str,
+        value: str = "",
+        *,
+        max_age: int | None = None,
+        path: str = "/",
+        domain: str | None = None,
+        secure: bool = True,
+        httponly: bool = True,
+        samesite: Literal["lax", "strict", "none"] = "lax",
+    ) -> None:
+        """Append a Set-Cookie header.
+
+        Cookies default to Secure, HttpOnly and SameSite=Lax. For local
+        HTTP development, explicitly pass `secure=False`. Use a separate
+        call for each cookie; Set-Cookie headers are never combined.
+        """
+        self.headers.append(
+            (
+                "set-cookie",
+                cookie_header(
+                    key,
+                    value,
+                    max_age,
+                    path,
+                    domain,
+                    secure,
+                    httponly,
+                    samesite,
+                ),
+            )
+        )
+
+    def delete_cookie(
+        self,
+        key: str,
+        *,
+        path: str = "/",
+        domain: str | None = None,
+        secure: bool = True,
+        httponly: bool = True,
+        samesite: Literal["lax", "strict", "none"] = "lax",
+    ) -> None:
+        """Expire a cookie using the same path and domain as when set."""
+        self.headers.append(
+            (
+                "set-cookie",
+                cookie_header(
+                    key,
+                    "",
+                    0,
+                    path,
+                    domain,
+                    secure,
+                    httponly,
+                    samesite,
+                    expires="Thu, 01 Jan 1970 00:00:00 GMT",
+                ),
+            )
+        )
+
 
 class Request(msgspec.Struct):
     """The current HTTP request, injected into any parameter typed `Request`.
 
     `scope` exposes server metadata; `path_params` contains raw path
     strings, and `query` parses the query string on first access. Use
-    `state` to share values with middleware on this request. Rapis fills
-    `body` before binding arguments if a selected parser needs it.
+    `state` to share values with middleware on this request. Use
+    `await request.read()` to read and cache the bounded body, or
+    `request.body` after a parser has read it. Access `cookies` to
+    lazily parse request cookies.
     """
 
     scope: Scope
@@ -120,6 +189,91 @@ class Request(msgspec.Struct):
     state: dict[str, Any] = msgspec.field(default_factory=dict)
     body: bytes = b""
     _query: dict[str, str] | None = None
+    _body_limit: int | None = _DEFAULT_MAX_BODY_SIZE
+    _body_state: Literal[
+        "unread", "reading", "read", "too_large", "failed"
+    ] = "unread"
+    _cookies: dict[str, str] | None = None
+
+    async def read(self) -> bytes:
+        """Read the body once, respecting the application and route caps.
+
+        Sequential reads return the cached bytes (including an empty body).
+        A concurrent first read or a retry after a failed transport read is
+        rejected; a body that exceeds the limit cannot be read again.
+        Direct reads from `proto` are outside this cache. Assigning to
+        `body` does not mark the transport as read.
+        """
+        if self._body_state != "unread":
+            return self._cached_body()
+        self._body_state = "reading"
+        limit = self._body_limit
+        try:
+            if limit is None:
+                self.body = await self.proto()
+            else:
+                remaining = limit
+                first = b""
+                buffer = None
+                async for chunk in self.proto:
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise HTTPError(413, "Request body too large")
+                    if buffer is None:
+                        if not first:
+                            first = (
+                                chunk if type(chunk) is bytes else bytes(chunk)
+                            )
+                            del chunk
+                            continue
+                        if not chunk:
+                            continue
+                        # Only allocate for multiple non-empty chunks.
+                        buffer = BytesIO(first)
+                        buffer.seek(0, SEEK_END)
+                        first = b""
+                    buffer.write(chunk)
+                    del chunk
+                self.body = first if buffer is None else buffer.getvalue()
+        except BaseException as exc:
+            self._body_state = (
+                "too_large"
+                if isinstance(exc, HTTPError) and exc.status == 413
+                else "failed"
+            )
+            raise
+        self._body_state = "read"
+        # A route cap can be narrowed during an outer middleware read.
+        if self._body_limit is not None and self._body_limit != limit:
+            self._set_body_limit(self._body_limit)
+        return self.body
+
+    def _cached_body(self) -> bytes:
+        if self._body_state == "read":
+            return self.body
+        if self._body_state == "too_large":
+            raise HTTPError(413, "Request body too large")
+        raise RuntimeError(
+            "Request body reading is already in progress or failed"
+        )
+
+    def _set_body_limit(self, limit: int | None) -> None:
+        """Apply the compiled limit, including to a cached body."""
+        self._body_limit = limit
+        if (
+            limit is not None
+            and self._body_state == "read"
+            and len(self.body) > limit
+        ):
+            self._body_state = "too_large"
+            raise HTTPError(413, "Request body too large")
+
+    @property
+    def cookies(self) -> dict[str, str]:
+        """Parse all Cookie headers; duplicate names use the last value."""
+        if self._cookies is None:
+            self._cookies = parse_cookies(self.scope.headers)
+        return self._cookies
 
     @property
     def query(self) -> dict[str, str]:

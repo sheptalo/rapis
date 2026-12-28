@@ -4,14 +4,12 @@ import functools
 import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from io import SEEK_END, BytesIO
 from typing import Any, Literal, get_type_hints
 
 import msgspec
 
 from rapis._annotations import strip_annotated
 from rapis._build.binding import Binders, build_binding, builtin_source
-from rapis.exceptions import HTTPError
 from rapis.serializer import _identity, empty_status, json
 from rapis.types import (
     PARSER_LITERAL,
@@ -85,21 +83,31 @@ def compile_handler(
         output = None if render is _identity else render
         return CompiledHandler((func, output, True if direct else bind), name)
 
-    # Bounded reads must stop at the limit even for empty responses.
-    specialize = serializer is json and body_limit is None
+    # All body-reading pipelines now enforce the same Request limit.
+    specialize = serializer is json
     if inner and _takes_request(func, params):
         call = _request_pipeline(func, render)
     elif specialize and render is _identity:
-        call = _response_pipeline(func, bind, needs_body)
+        call = _response_pipeline(func, bind, needs_body, body_limit)
     elif specialize and return_type is type(None):
         call = _empty_pipeline(
-            func, bind, needs_body, empty_status(spec.status)
+            func, bind, needs_body, body_limit, empty_status(spec.status)
         )
     else:
-        call = _pipeline(func, bind, needs_body, render, body_limit)
+        call = _pipeline(func, bind, needs_body, body_limit, render)
     for mw in reversed(inner):
         call = functools.partial(mw, call)
+    if body_limit is not None and body_limit != max_body_size:
+        call = _route_body_limit(call, body_limit)
     return CompiledHandler((call, None, True), name)
+
+
+def _route_body_limit(call: Handler, limit: int) -> Handler:
+    async def run(req: Request) -> Response:
+        req._set_body_limit(limit)  # noqa: SLF001 - compiled route cap
+        return await call(req)
+
+    return run
 
 
 def _takes_request(func: Callable[..., Any], params: list[Param]) -> bool:
@@ -142,6 +150,7 @@ def _response_pipeline(
     func: Callable[..., Awaitable[Response]],
     bind: ParserCallable | None,
     needs_body: bool,
+    body_limit: int | None,
 ) -> Handler:
     if bind is None:
 
@@ -153,7 +162,8 @@ def _response_pipeline(
     if needs_body:
 
         async def with_body(req: Request) -> Response:
-            req.body = await req.proto()
+            req._set_body_limit(body_limit)  # noqa: SLF001 - compiled cap
+            await req.read()
             return await func(**bind(req))
 
         return with_body
@@ -168,6 +178,7 @@ def _empty_pipeline(
     func: Callable[..., Awaitable[Any]],
     bind: ParserCallable | None,
     needs_body: bool,
+    body_limit: int | None,
     status: int,
 ) -> Handler:
     if bind is None:
@@ -181,7 +192,8 @@ def _empty_pipeline(
     if needs_body:
 
         async def with_body(req: Request) -> Response:
-            req.body = await req.proto()
+            req._set_body_limit(body_limit)  # noqa: SLF001 - compiled cap
+            await req.read()
             await func(**bind(req))
             return Response(status)
 
@@ -198,8 +210,8 @@ def _pipeline(
     func: Callable[..., Awaitable[Any]],
     bind: ParserCallable | None,
     needs_body: bool,
-    render: SerializerCallable,
     body_limit: int | None,
+    render: SerializerCallable,
 ) -> Handler:
     if bind is None:
 
@@ -209,54 +221,17 @@ def _pipeline(
 
         return run_plain
 
-    if body_limit is not None:
-        return _bounded_pipeline(func, bind, render, body_limit)
-
     if needs_body:
 
         async def run_body(req: Request) -> Response:
-            req.body = await req.proto()
+            req._set_body_limit(body_limit)  # noqa: SLF001 - compiled cap
+            await req.read()
             result = await func(**bind(req))
             return render(result)
 
         return run_body
 
     async def run(req: Request) -> Response:
-        result = await func(**bind(req))
-        return render(result)
-
-    return run
-
-
-def _bounded_pipeline(
-    func: Callable[..., Awaitable[Any]],
-    bind: ParserCallable,
-    render: SerializerCallable,
-    body_limit: int,
-) -> Handler:
-    async def run(req: Request) -> Response:
-        remaining = body_limit
-        first = b""
-        body = None
-        async for chunk in req.proto:
-            remaining -= len(chunk)
-            if remaining < 0:
-                raise HTTPError(413, "Request body too large")
-            if body is None:
-                if not first:
-                    first = chunk if type(chunk) is bytes else bytes(chunk)
-                    del chunk
-                    continue
-                if not chunk:
-                    continue
-                # Only allocate a buffer for multiple non-empty chunks.
-                body = BytesIO(first)
-                body.seek(0, SEEK_END)
-                first = b""
-            body.write(chunk)
-            del chunk
-        req.body = first if body is None else body.getvalue()
-        del first, body
         result = await func(**bind(req))
         return render(result)
 
