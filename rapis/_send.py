@@ -202,24 +202,27 @@ async def send_stream(
         if key.lower() != "transfer-encoding"
     ]
     _default_header(headers, "content-type", response.media_type)
-    iterator = aiter(response.stream)
-    try:
-        if _without_body(response.status):
-            headers = [
-                (key, value)
-                for key, value in headers
-                if key.lower() != "content-length" or response.status == 304
-            ]
-            if response.status == 205:
-                headers.append(("content-length", "0"))
-        if scope.method == "HEAD" or _without_body(response.status):
+    if _without_body(response.status):
+        headers = [
+            (key, value)
+            for key, value in headers
+            if key.lower() != "content-length" or response.status == 304
+        ]
+        if response.status == 205:
+            headers.append(("content-length", "0"))
+    if scope.method == "HEAD" or _without_body(response.status):
+        iterator = aiter(response.stream)
+        try:
             proto.response_empty(response.status, headers)
-            return
-        transport = proto.response_stream(response.status, headers)
-        await _stream_until_disconnect(proto, transport, iterator)
-    finally:
-        if (close := getattr(iterator, "aclose", None)) is not None:
-            await close()
+        finally:
+            await _close_stream(iterator)
+        return
+    await _stream_until_disconnect(proto, response, headers)
+
+
+async def _close_stream(iterator: AsyncIterator[bytes | str]) -> None:
+    if (close := getattr(iterator, "aclose", None)) is not None:
+        await close()
 
 
 async def _write_chunks(
@@ -241,15 +244,37 @@ async def _write_chunks(
 
 async def _stream_until_disconnect(
     proto: HttpProtocol,
-    transport: HttpStream,
-    iterator: AsyncIterator[bytes | str],
+    response: StreamingResponse,
+    headers: Headers,
 ) -> None:
     async def watch() -> None:
         await proto.client_disconnect()
 
-    disconnect = asyncio.create_task(watch())
-    writer = asyncio.create_task(_write_chunks(transport, iterator))
+    started = False
+    closing = False
+    close_error: BaseException | None = None
+
+    async def write() -> None:
+        nonlocal started, closing, close_error
+        started = True
+        iterator = aiter(response.stream)
+        try:
+            transport = proto.response_stream(response.status, headers)
+            await _write_chunks(transport, iterator)
+        finally:
+            # Finalize in the task and context that consumed the iterator.
+            closing = True
+            try:
+                await _close_stream(iterator)
+            except BaseException as exc:
+                close_error = exc
+                raise
+
+    disconnect: asyncio.Task[None] | None = None
+    writer: asyncio.Task[None] | None = None
     try:
+        disconnect = asyncio.create_task(watch())
+        writer = asyncio.create_task(write())
         done, _ = await asyncio.wait(
             (writer, disconnect), return_when=asyncio.FIRST_COMPLETED
         )
@@ -258,6 +283,15 @@ async def _stream_until_disconnect(
         else:
             writer.result()
     finally:
-        writer.cancel()
-        disconnect.cancel()
-        await asyncio.gather(writer, disconnect, return_exceptions=True)
+        if writer is not None and not closing:
+            writer.cancel()
+        if disconnect is not None:
+            disconnect.cancel()
+        await asyncio.gather(
+            *(task for task in (writer, disconnect) if task is not None),
+            return_exceptions=True,
+        )
+        if not started:
+            await _close_stream(aiter(response.stream))
+        if close_error is not None:
+            raise close_error

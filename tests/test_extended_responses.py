@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
@@ -282,14 +283,20 @@ def test_stream_waits_for_transport_and_closes_on_disconnect(
     async def run() -> None:
         router = Router()
         seen: list[str] = []
+        context = ContextVar("stream_context", default="outside")
 
         async def chunks() -> AsyncIterator[bytes]:
+            owner = asyncio.current_task()
+            token = context.set("inside")
             try:
                 seen.append("first")
                 yield b"one"
                 seen.append("second")
                 yield b"two"
             finally:
+                assert asyncio.current_task() is owner
+                context.reset(token)
+                assert context.get() == "outside"
                 seen.append("closed")
 
         @router.get("/")
@@ -312,6 +319,252 @@ def test_stream_waits_for_transport_and_closes_on_disconnect(
         assert seen == ["first", "closed"]
         assert proto.transport.cancelled.is_set()
         assert proto.watcher_closed.is_set()
+        assert context.get() == "outside"
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(run())
+
+
+class _CloseTrackingIterator:
+    def __init__(self) -> None:
+        self.reads = 0
+        self.closes = 0
+        self.owner: asyncio.Task | None = None
+        self.closing = asyncio.Event()
+        self.release = asyncio.Event()
+        self.release.set()
+        self.closed = asyncio.Event()
+
+    def __aiter__(self) -> "_CloseTrackingIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
+        self.owner = asyncio.current_task()
+        self.reads += 1
+        if self.reads > 1:
+            raise StopAsyncIteration
+        return b"one"
+
+    async def aclose(self) -> None:
+        self.closes += 1
+        if self.owner is not None:
+            assert asyncio.current_task() is self.owner
+        self.closing.set()
+        await self.release.wait()
+        self.closed.set()
+
+
+@pytest.mark.parametrize(("method", "status"), [("HEAD", 200), ("GET", 204)])
+def test_stream_without_body_closes_unstarted_iterator(
+    method: str, status: int
+) -> None:
+    async def run() -> None:
+        router = Router()
+        iterator = _CloseTrackingIterator()
+
+        @router.route("/", methods=("GET", "HEAD"))
+        async def handler() -> StreamingResponse:
+            return StreamingResponse(stream=iterator, status=status)
+
+        proto = _DisconnectProtocol()
+        await App(router).__rsgi__(
+            _Scope(method, "/", "", HTTPHeaders()), proto
+        )
+        assert iterator.reads == 0
+        assert iterator.closes == 1
+        assert iterator.closed.is_set()
+        assert not proto.transport.writing.is_set()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fail_start", [False, True])
+def test_stream_iterable_acquisition_and_close_share_context(
+    fail_start: bool,
+) -> None:
+    context = ContextVar("stream_context", default="outside")
+    seen: list[str] = []
+
+    class Iterable:
+        def __aiter__(self) -> AsyncIterator[bytes]:
+            owner = asyncio.current_task()
+            token = context.set("inside")
+
+            class Iterator(_CloseTrackingIterator):
+                async def __anext__(self) -> bytes:
+                    assert asyncio.current_task() is owner
+                    assert context.get() == "inside"
+                    return await super().__anext__()
+
+                async def aclose(self) -> None:
+                    assert asyncio.current_task() is owner
+                    context.reset(token)
+                    await super().aclose()
+                    seen.append("closed")
+
+            return Iterator()
+
+    class StartFailingProtocol(_DisconnectProtocol):
+        def response_stream(
+            self, status: int, headers: Headers
+        ) -> _BlockedTransport:
+            if fail_start:
+                raise RuntimeError("start failed")
+            return super().response_stream(status, headers)
+
+    async def run() -> None:
+        router = Router()
+
+        @router.get("/")
+        async def handler() -> StreamingResponse:
+            return StreamingResponse(stream=Iterable())
+
+        proto = StartFailingProtocol()
+        proto.transport.release.set()
+        app = App(router)
+        scope = _Scope("GET", "/", "", HTTPHeaders())
+        if fail_start:
+            with pytest.raises(RuntimeError, match="start failed"):
+                await app.__rsgi__(scope, proto)
+        else:
+            await app.__rsgi__(scope, proto)
+        assert seen == ["closed"]
+        assert context.get() == "outside"
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(run())
+
+
+def test_stream_cancelled_before_writer_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def cancel_before_schedule(
+        *_args: object, **_kwargs: object
+    ) -> None:
+        raise asyncio.CancelledError
+
+    async def run() -> None:
+        router = Router()
+        iterator = _CloseTrackingIterator()
+
+        @router.get("/")
+        async def handler() -> StreamingResponse:
+            return StreamingResponse(stream=iterator)
+
+        proto = _DisconnectProtocol()
+        monkeypatch.setattr(asyncio, "wait", cancel_before_schedule)
+        with pytest.raises(asyncio.CancelledError):
+            await App(router).__rsgi__(
+                _Scope("GET", "/", "", HTTPHeaders()), proto
+            )
+        assert iterator.reads == 0
+        assert iterator.closes == 1
+        assert iterator.closed.is_set()
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel_request", [False, True])
+def test_stream_close_already_started_can_finish(
+    cancel_request: bool,
+) -> None:
+    async def run() -> None:
+        router = Router()
+        iterator = _CloseTrackingIterator()
+        iterator.release.clear()
+
+        @router.get("/")
+        async def handler() -> StreamingResponse:
+            return StreamingResponse(stream=iterator)
+
+        proto = _DisconnectProtocol()
+        proto.transport.release.set()
+        task = asyncio.create_task(
+            App(router).__rsgi__(_Scope("GET", "/", "", HTTPHeaders()), proto)
+        )
+        await asyncio.wait_for(iterator.closing.wait(), 1)
+        if cancel_request:
+            task.cancel()
+        else:
+            proto.disconnected.set()
+        await asyncio.wait_for(proto.watcher_closed.wait(), 1)
+        iterator.release.set()
+        if cancel_request:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        else:
+            await asyncio.wait_for(task, 1)
+        assert iterator.reads == 2
+        assert iterator.closes == 1
+        assert iterator.closed.is_set()
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(run())
+
+
+def test_transport_error_closes_generator_in_writer_context() -> None:
+    class FailingTransport(_BlockedTransport):
+        async def send_bytes(self, _data: bytes) -> None:
+            raise RuntimeError("transport failed")
+
+    async def run() -> None:
+        router = Router()
+        context = ContextVar("stream_context", default="outside")
+        seen: list[str] = []
+
+        async def chunks() -> AsyncIterator[bytes]:
+            owner = asyncio.current_task()
+            token = context.set("inside")
+            try:
+                yield b"one"
+            finally:
+                assert asyncio.current_task() is owner
+                context.reset(token)
+                seen.append("closed")
+
+        @router.get("/")
+        async def handler() -> StreamingResponse:
+            return StreamingResponse(stream=chunks())
+
+        proto = _DisconnectProtocol()
+        proto.transport = FailingTransport()
+        with pytest.raises(RuntimeError, match="transport failed"):
+            await App(router).__rsgi__(
+                _Scope("GET", "/", "", HTTPHeaders()), proto
+            )
+        assert seen == ["closed"]
+        assert context.get() == "outside"
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(run())
+
+
+def test_stream_close_error_is_not_swallowed_on_disconnect() -> None:
+    class FailingIterator(_CloseTrackingIterator):
+        async def aclose(self) -> None:
+            await super().aclose()
+            raise ValueError("close failed")
+
+    async def run() -> None:
+        router = Router()
+        iterator = FailingIterator()
+
+        @router.get("/")
+        async def handler() -> StreamingResponse:
+            return StreamingResponse(stream=iterator)
+
+        proto = _DisconnectProtocol()
+        task = asyncio.create_task(
+            App(router).__rsgi__(_Scope("GET", "/", "", HTTPHeaders()), proto)
+        )
+        await asyncio.wait_for(proto.transport.writing.wait(), 1)
+        proto.disconnected.set()
+        with pytest.raises(ValueError, match="close failed"):
+            await asyncio.wait_for(task, 1)
+        assert iterator.closes == 1
+        assert proto.watcher_closed.is_set()
+        assert asyncio.all_tasks() == {asyncio.current_task()}
 
     asyncio.run(run())
 
