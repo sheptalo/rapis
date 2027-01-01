@@ -113,7 +113,7 @@ def _read_parts(
                 if isinstance(event, backend.MultipartSegment):
                     part = event if event.name in repeated else None
                 elif part is not None and event is None:
-                    _store(values, repeated[part.name], part, chunks)
+                    _store(values, repeated, part, chunks)
                     chunks.clear()
                     part = None
                 elif part is not None:
@@ -135,10 +135,13 @@ def _is_list(tp: Any) -> bool:
 
 def _store(
     values: dict[str, Any],
-    repeated: bool,
+    repeated: dict[str, bool],
     part: MultipartSegment,
     chunks: list[bytes],
 ) -> None:
+    name = part.name
+    if name is None:
+        raise HTTPError(400, "Missing multipart field name")
     data = b"".join(chunks)
     value: str | UploadFile
     if part.filename is not None:
@@ -149,9 +152,9 @@ def _store(
         except (LookupError, ValueError) as exc:
             raise HTTPError(400, "Invalid multipart text encoding") from exc
 
-    if repeated:
-        values.setdefault(part.name, []).append(value)
-    elif part.name in values:
+    if repeated[name]:
+        values.setdefault(name, []).append(value)
+    elif name in values:
         raise HTTPError(400, "Duplicate scalar multipart field")
     else:
-        values[part.name] = value
+        values[name] = value
