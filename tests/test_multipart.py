@@ -156,6 +156,14 @@ def test_bind_fields_files_and_query_through_rsgi() -> None:
         (form(part("count", b"1"))[:-6], CONTENT_TYPE, 400),
         (form(part("count", b"no")), CONTENT_TYPE, 400),
         (form(part("other", b"1")), CONTENT_TYPE, 400),
+        (
+            form(
+                part("count", b"1"),
+                b"Content-Disposition: form-data\r\n\r\nunnamed",
+            ),
+            CONTENT_TYPE,
+            400,
+        ),
         (form(part("count", b"1"), part("count", b"2")), CONTENT_TYPE, 400),
         (form(part("count", b"\xff")), CONTENT_TYPE, 400),
         (

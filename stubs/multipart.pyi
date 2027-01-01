@@ -1,4 +1,4 @@
-"""Partial development stub for multipart 1.3.x (defnull/multipart)."""
+"""Partial development stub for multipart 1.3.x and 2.x (defnull/multipart)."""
 
 from collections.abc import Callable, Generator
 from types import TracebackType
@@ -9,11 +9,10 @@ class ParserError(MultipartError): ...
 class ParserLimitReached(MultipartError): ...  # noqa: N818
 
 class MultipartSegment:
-    name: str
+    name: str | None
     filename: str | None
     content_type: str | None
     charset: str | None
-    def __init__(self, parser: PushMultipartParser) -> None: ...
 
 class PushMultipartParser:
     def __init__(
